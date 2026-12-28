@@ -1123,7 +1123,8 @@ wasm_func_t::wasm_func_t(
     } else {
       auto *const holding =
           const_cast<WasmEdge::Runtime::Instance::ModuleInstance *>(mod);
-      if (!holding->addHolder()) {
+      if (const auto res = holding->addHolder(); !res) {
+        spdlog::error(res.error());
         funcref = WasmEdge::RefVariant();
         return;
       }

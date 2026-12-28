@@ -101,11 +101,15 @@ public:
   /// owner of the instance. It can call functions of a VM and launch async
   /// calls. These uses of a VM or an executor are not possible in it: the end
   /// of one, a cleanup of a VM, and a wait for an async call. It must not wait
-  /// for work of the host that needs the finalizer to return first.
+  /// for work of the host that needs the finalizer to return first. It must not
+  /// launch a call to its own instance or take a holder of it, because nothing
+  /// can keep the instance any longer.
   ///
   /// The same limits apply to the destructors of the host functions of the
   /// instance. So a host function must not own a VM or an executor: the process
-  /// aborts if the end of the instance destroys the function.
+  /// aborts if the end of the instance destroys the function. Such a destructor
+  /// must not look up anything in the instance, because the lists of the
+  /// instance can name parts that are gone.
   ModuleInstance(std::string_view Name, void *Data = nullptr,
                  std::function<void(void *)> Finalizer = nullptr)
       : NodeOwner(this), ModName(Name), HostData(Data),

@@ -341,7 +341,8 @@ struct LayoutDigest {
     WASMEDGE_LAYOUT(decltype(GC::ModuleRegistry::GraphT::Table),
                     offsetof(T, Directory), offsetof(T, ChunkCount),
                     offsetof(T, NextUnused), offsetof(T, FreeList),
-                    T::kChunkEntries);
+                    T::kChunkEntries, GC::ModuleId::kIndexCount,
+                    GC::ModuleId::kMaxGeneration);
     WASMEDGE_LAYOUT(GC::ModuleNodeOwner, offsetof(T, Registry),
                     offsetof(T, Node));
     WASMEDGE_LAYOUT(GC::Allocator::Hooks, offsetof(T, PreCycle),
