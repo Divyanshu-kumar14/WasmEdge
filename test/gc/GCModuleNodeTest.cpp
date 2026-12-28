@@ -9,19 +9,43 @@
 ///
 /// \file
 /// This file contains tests for the module nodes of the collector: the
-/// lifetime word.
+/// lifetime word and the node table.
 ///
 //===----------------------------------------------------------------------===//
 
 #include "gc/lifetimeword.h"
+#include "gc/nodetable.h"
 
 #include <gtest/gtest.h>
+
+#include <atomic>
+#include <cstdint>
+#include <set>
 
 namespace {
 
 using namespace WasmEdge;
 using GC::OwnerRelease;
 using GC::PinKind;
+
+struct TestEntry {
+  uint32_t Index;
+  std::atomic<uint32_t> Generation;
+  TestEntry *NextFree;
+};
+
+// Takes an entry, and grows the table first if it has no room.
+template <typename TableT> TestEntry *growAndTake(TableT &Table) {
+  if (auto *Entry = Table.takeLocked()) {
+    return Entry;
+  }
+  auto Growth = Table.makeGrowth();
+  if (!Growth) {
+    return nullptr;
+  }
+  Table.growLocked(*Growth);
+  return Table.takeLocked();
+}
 
 TEST(GCModuleNodeTest, WordCountsPins) {
   // Test the pin counts of the lifetime word.
@@ -197,6 +221,123 @@ TEST(GCModuleNodeTest, WordReleasesPins) {
     EXPECT_TRUE(S.Escaped);
     EXPECT_FALSE(S.hasPins());
   }
+}
+
+TEST(GCModuleNodeTest, TableReusesEntries) {
+  // Test the reuse of entries.
+  //   1.  The first entry has index 1 and generation 1.
+  //   2.  A freed entry comes back with a new generation.
+  //   3.  Growth keeps the indexes distinct and moves no entry.
+  using Id = GC::NodeId<32, 32>;
+  using Table = GC::NodeTable<TestEntry, Id>;
+  static_assert(Table::kChunkEntries == 4096);
+  Table T;
+
+  // 1. The first entry has index 1 and generation 1.
+  EXPECT_EQ(T.takeLocked(), nullptr);
+  EXPECT_FALSE(T.isFullLocked());
+  EXPECT_EQ(T.find(Id{}), nullptr);
+  TestEntry *First = growAndTake(T);
+  ASSERT_NE(First, nullptr);
+  EXPECT_EQ(First->Index, 1U);
+  EXPECT_EQ(First->Generation.load(), 1U);
+  EXPECT_EQ(T.get(1), First);
+  EXPECT_EQ(T.find(Id{1, 1}), First);
+  EXPECT_EQ(T.find(Id{1, 0}), nullptr);
+  EXPECT_EQ(T.find(Id{1, 2}), nullptr);
+
+  // 2. After a free, the old id finds nothing, and the entry comes back.
+  T.freeLocked(*First);
+  EXPECT_EQ(T.find(Id{1, 1}), nullptr);
+  EXPECT_EQ(T.takeLocked(), First);
+  EXPECT_EQ(First->Index, 1U);
+  EXPECT_EQ(First->Generation.load(), 2U);
+  EXPECT_EQ(T.find(Id{1, 2}), First);
+  EXPECT_EQ(T.find(Id{1, 1}), nullptr);
+
+  // 3. After 5,000 takes, the indexes are distinct and no entry moved.
+  std::set<uint32_t> Indexes{First->Index};
+  for (uint32_t I = 0; I < 5000; ++I) {
+    TestEntry *Entry = growAndTake(T);
+    ASSERT_NE(Entry, nullptr);
+    EXPECT_EQ(T.get(Entry->Index), Entry);
+    Indexes.insert(Entry->Index);
+  }
+  EXPECT_EQ(Indexes.size(), 5001U);
+  EXPECT_EQ(Indexes.count(0), 0U);
+  EXPECT_EQ(T.get(1), First);
+}
+
+TEST(GCModuleNodeTest, TableRetiresEntries) {
+  // Test the limits of the table.
+  //   1.  A table with no index left is full.
+  //   2.  An entry at the last generation is retired.
+  using Id = GC::NodeId<3, 2>;
+  using Table = GC::NodeTable<TestEntry, Id>;
+  static_assert(Table::kChunkEntries == 8);
+  static_assert(Id::kMaxGeneration == 3);
+  Table T;
+
+  // 1. Seven takes pass, and then the table is full.
+  TestEntry *First = nullptr;
+  for (uint32_t I = 1; I <= 7; ++I) {
+    TestEntry *Entry = growAndTake(T);
+    ASSERT_NE(Entry, nullptr);
+    EXPECT_EQ(Entry->Index, I);
+    EXPECT_FALSE(I < 7 && T.isFullLocked());
+    if (I == 1) {
+      First = Entry;
+    }
+  }
+  EXPECT_EQ(T.takeLocked(), nullptr);
+  EXPECT_TRUE(T.isFullLocked());
+
+  // 2. One entry goes through generations 1, 2, and 3.
+  for (uint32_t Generation = 1; Generation <= 3; ++Generation) {
+    EXPECT_EQ(First->Generation.load(), Generation);
+    EXPECT_EQ(T.find(Id{1, Generation}), First);
+    T.freeLocked(*First);
+    if (Generation < 3) {
+      EXPECT_FALSE(T.isFullLocked());
+      ASSERT_EQ(T.takeLocked(), First);
+    }
+  }
+  EXPECT_EQ(First->Generation.load(), 0U);
+  EXPECT_EQ(T.takeLocked(), nullptr);
+  EXPECT_TRUE(T.isFullLocked());
+  for (uint32_t Generation = 0; Generation <= 3; ++Generation) {
+    EXPECT_EQ(T.find(Id{1, Generation}), nullptr);
+  }
+}
+
+TEST(GCModuleNodeTest, TableDropsUnusedGrowth) {
+  // Test a growth that the table does not need.
+  //   1.  The second of two growths changes nothing.
+  using Id = GC::NodeId<3, 2>;
+  GC::NodeTable<TestEntry, Id> T;
+
+  // 1. The second of two growths changes nothing.
+  auto Used = T.makeGrowth();
+  auto Unused = T.makeGrowth();
+  ASSERT_TRUE(Used);
+  ASSERT_TRUE(Unused);
+  T.growLocked(*Used);
+  TestEntry *First = T.takeLocked();
+  TestEntry *Second = T.takeLocked();
+  ASSERT_NE(First, nullptr);
+  ASSERT_NE(Second, nullptr);
+  T.growLocked(*Unused);
+  EXPECT_EQ(T.get(1), First);
+  EXPECT_EQ(T.get(2), Second);
+  EXPECT_EQ(T.find(Id{1, 1}), First);
+  EXPECT_EQ(T.find(Id{2, 1}), Second);
+  for (uint32_t I = 3; I <= 7; ++I) {
+    TestEntry *Entry = T.takeLocked();
+    ASSERT_NE(Entry, nullptr);
+    EXPECT_EQ(Entry->Index, I);
+  }
+  EXPECT_EQ(T.takeLocked(), nullptr);
+  EXPECT_TRUE(T.isFullLocked());
 }
 
 } // namespace
