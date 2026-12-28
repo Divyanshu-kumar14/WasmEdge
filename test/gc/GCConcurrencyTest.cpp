@@ -595,6 +595,75 @@ TEST(GCConcurrencyTest, PlainDeletesDuringCycles) {
   });
 }
 
+// (module
+//   (import "p" "f" (func $f (result i32)))
+//   (func (export "run") (result i32) (call $f)))
+const std::array<Byte, 45> ImporterWasm{
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60,
+    0x00, 0x01, 0x7f, 0x02, 0x07, 0x01, 0x01, 0x70, 0x01, 0x66, 0x00, 0x00,
+    0x03, 0x02, 0x01, 0x00, 0x07, 0x07, 0x01, 0x03, 0x72, 0x75, 0x6e, 0x00,
+    0x01, 0x0a, 0x06, 0x01, 0x04, 0x00, 0x10, 0x00, 0x0b};
+
+TEST(GCConcurrencyTest, ImportRacesProviderRelease) {
+  // Test a thread that instantiates an importer while another one terminates
+  // the provider, which two stores list. The importer works and keeps the
+  // provider until it ends, or the import is unknown. The provider ends once.
+  // Best-effort race. The delay of the release follows the last result, so that
+  // the rounds stay near the point where the result changes.
+  const QuietLog Quiet;
+  GuestRunner R(Engine::Interpreter);
+  Runtime::StoreManager First;
+  const auto Mod = loadModule(ImporterWasm, Engine::Interpreter);
+  ASSERT_NE(Mod, nullptr);
+  std::chrono::microseconds Delay{0};
+  for (int Round = 0; Round < 500; ++Round) {
+    std::atomic<uint32_t> Ends{0};
+    auto Provider = std::make_unique<Runtime::Instance::ModuleInstance>(
+        "p", &Ends, [](void *Data) {
+          static_cast<std::atomic<uint32_t> *>(Data)->fetch_add(1);
+        });
+    ASSERT_TRUE(Provider->addHostFunc(
+        "f", std::make_unique<HostCall>(
+                 std::vector<ValType>{}, std::vector<ValType>{TypeCode::I32},
+                 [](const auto &, auto, Span<ValVariant> Rets) -> Expect<void> {
+                   Rets[0].emplace<uint32_t>(UINT32_C(7));
+                   return {};
+                 })));
+    ASSERT_TRUE(R.getExecutor().registerModule(First, *Provider));
+    ASSERT_TRUE(R.getExecutor().registerModule(R.getStore(), *Provider));
+
+    std::atomic<bool> Ready{false}, Go{false};
+    Expect<std::unique_ptr<Runtime::Instance::ModuleInstance>> Importer;
+    std::thread Other([&] {
+      Ready.store(true);
+      waitFor([&] { return Go.load(); });
+      Importer = R.getExecutor().instantiateModule(R.getStore(), *Mod);
+    });
+    waitFor([&] { return Ready.load(); });
+    Go.store(true);
+    const auto Start = std::chrono::steady_clock::now();
+    waitFor([&] { return std::chrono::steady_clock::now() - Start >= Delay; });
+    Provider.release()->terminate();
+    Other.join();
+    if (!Importer) {
+      Delay += std::chrono::microseconds(2);
+    } else if (Delay.count() > 0) {
+      Delay -= std::chrono::microseconds(2);
+    }
+
+    if (Importer) {
+      EXPECT_EQ(Ends.load(), 0U);
+      const auto Res = R.invoke(**Importer, "run");
+      ASSERT_TRUE(Res);
+      EXPECT_EQ(Res->at(0).first.get<uint32_t>(), 7U);
+      Importer->reset();
+    } else {
+      EXPECT_EQ(Importer.error(), ErrCode::Value::UnknownImport);
+    }
+    ASSERT_EQ(Ends.load(), 1U);
+  }
+}
+
 TEST(GCConcurrencyTest, QueuedArgumentSurvives) {
   // Test a struct whose only root is the argument of an async call, while a
   // cycle runs at the launch. The worker reads the struct. A worker drops the

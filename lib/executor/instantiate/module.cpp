@@ -178,21 +178,29 @@ Executor::instantiate(Runtime::StoreManager &StoreMgr, const AST::Module &Mod,
     return Unexpect(ErrCode::Value::AllocationFailed);
   }
 
+  // Each import adds at most one dependency. Reserve the room now, because the
+  // finder adds them under the lock of the store.
+  EXPECTED_TRY(ModInst
+                   ->reserveDependencies(static_cast<uint32_t>(
+                       Mod.getImportSection().getContent().size()))
+                   .map_error([](auto E) {
+                     spdlog::error(E);
+                     spdlog::error(ErrInfo::InfoAST(ASTNodeAttr::Module));
+                     return E;
+                   }));
+
   // A provider found in the store becomes a dependency of this instance.
-  CoreModuleFinder ModuleFinder = [&StoreMgr,
-                                   &ModInst](std::string_view ModName)
-      -> const WasmEdge::Runtime::Instance::ModuleInstance * {
-    using WasmEdge::Runtime::Instance::ModuleInstance;
+  using Runtime::Instance::ModuleInstance;
+  CoreModuleFinder ModuleFinder =
+      [&StoreMgr,
+       &ModInst](std::string_view ModName) -> Expect<const ModuleInstance *> {
     return StoreMgr.withModuleLocked(
         ModName,
-        [&ModInst](const ModuleInstance *Found) -> const ModuleInstance * {
+        [&ModInst](
+            const ModuleInstance *Found) -> Expect<const ModuleInstance *> {
           if (Found) {
-            if (auto Res = ModInst->addDependency(
-                    *const_cast<ModuleInstance *>(Found));
-                unlikely(!Res)) {
-              spdlog::error(Res.error());
-              return nullptr;
-            }
+            EXPECTED_TRY(
+                ModInst->addDependency(*const_cast<ModuleInstance *>(Found)));
           }
           return Found;
         });

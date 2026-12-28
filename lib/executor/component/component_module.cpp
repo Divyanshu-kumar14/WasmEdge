@@ -202,7 +202,7 @@ ComponentExecutor::instantiateModule(
   // name, a core instance.
   Executor::CoreModuleFinder ModuleFinder = [&CompInst,
                                              Args](std::string_view ModName)
-      -> const Runtime::Instance::ModuleInstance * {
+      -> Expect<const Runtime::Instance::ModuleInstance *> {
     for (const auto &Arg : Args) {
       if (Arg.getName() == ModName) {
         auto Found = CompInst.getCoreModuleInstance(Arg.getIndex());

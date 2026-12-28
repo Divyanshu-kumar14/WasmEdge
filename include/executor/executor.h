@@ -197,9 +197,11 @@ public:
   /// Getter for configuration.
   const Configure &getConfigure() const { return Conf; }
 
-  /// Resolve the imports of a core module by module name.
+  /// Resolve the imports of a core module by module name. A null value means
+  /// that no module has the name. An error means that the module exists but
+  /// cannot be imported.
   using CoreModuleFinder =
-      std::function<const Runtime::Instance::ModuleInstance *(
+      std::function<Expect<const Runtime::Instance::ModuleInstance *>(
           std::string_view)>;
 
   /// Instantiate a WASM Module as an anonymous module instance. `Stop` is the

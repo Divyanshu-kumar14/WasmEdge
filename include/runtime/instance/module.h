@@ -1000,11 +1000,23 @@ protected:
     }
   }
 
+  /// Make room for `Count` more dependencies. Only the thread that instantiates
+  /// this instance calls it. Fails with RuntimeInitFailed if this instance has
+  /// no node, or with AllocationFailed. A failure changes nothing.
+  Expect<void> reserveDependencies(uint32_t Count) noexcept {
+    auto *const Node = NodeOwner.getNode();
+    if (unlikely(Node == nullptr)) {
+      return Unexpect(ErrCode::Value::RuntimeInitFailed);
+    }
+    return NodeOwner.getRegistry()->reserveEdges(*Node, Count);
+  }
+
   /// Keep `Provider`, another instance, alive until this one ends. Only the
-  /// thread that instantiates this instance calls it. Fails with
-  /// RuntimeInitFailed if one of the two has no node, with AllocationFailed,
-  /// with ModuleReleased if the owner terminated `Provider`, or with
-  /// ModulePinLimit if `Provider` has too many pins. A failure adds nothing.
+  /// thread that instantiates this instance calls it. Allocates nothing if
+  /// `reserveDependencies` made the room. Fails with RuntimeInitFailed if one
+  /// of the two has no node, with AllocationFailed, with ModuleReleased if the
+  /// owner terminated `Provider`, or with ModulePinLimit if `Provider` has too
+  /// many pins. A failure adds nothing.
   Expect<void> addDependency(ModuleInstance &Provider) noexcept {
     auto *const Node = NodeOwner.getNode();
     auto *const Other = Provider.NodeOwner.getNode();

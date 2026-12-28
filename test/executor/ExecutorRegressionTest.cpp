@@ -336,6 +336,101 @@ TEST(ExecutorRegressionTest, Import) {
   }
 }
 
+TEST(ExecutorRegressionTest, ImportsPinProviderOnce) {
+  // Test a module that imports two functions of one provider. The import pins
+  // of the provider rise by one, and fall by one when the importer ends.
+  // (module
+  //   (import "p" "f" (func))
+  //   (import "p" "g" (func)))
+  std::array<WasmEdge::Byte, 29> Wasm{
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04,
+      0x01, 0x60, 0x00, 0x00, 0x02, 0x0d, 0x02, 0x01, 0x70, 0x01,
+      0x66, 0x00, 0x00, 0x01, 0x70, 0x01, 0x67, 0x00, 0x00};
+  Configure Conf;
+  Loader::Loader Loader(Conf);
+  Validator::Validator Validator(Conf);
+  Executor::Executor Executor(Conf);
+  Runtime::Instance::ModuleInstance Provider("p");
+  ASSERT_TRUE(Provider.addHostFunc("f", std::make_unique<Nop>()));
+  ASSERT_TRUE(Provider.addHostFunc("g", std::make_unique<Nop>()));
+  Runtime::StoreManager Store;
+  ASSERT_TRUE(Executor.registerModule(Store, Provider));
+  auto Mod = Loader.parseModule(Wasm);
+  ASSERT_TRUE(Mod);
+  ASSERT_TRUE(Validator.validate(**Mod));
+
+  const auto &Word = Provider.getNode()->Word;
+  const uint32_t Pins = Word.load().ImportPins;
+  auto Importer = Executor.instantiateModule(Store, **Mod);
+  ASSERT_TRUE(Importer);
+  EXPECT_EQ(Word.load().ImportPins, Pins + 1);
+  Importer->reset();
+  EXPECT_EQ(Word.load().ImportPins, Pins);
+}
+
+TEST(ExecutorRegressionTest, ReleasedProviderIsRefused) {
+  // Test imports from a provider that its owner terminated while a holder keeps
+  // it, after another store took it. Each instantiation fails with
+  // ModuleReleased, adds no pin, and leaves no module. The release of the
+  // holder then deletes the provider once.
+  // 1. The provider has a plain name.
+  // 2. The provider has the name of an official plugin, which gets no stand-in.
+  // (module
+  //   (import "p" "f" (func)))
+  std::array<WasmEdge::Byte, 23> PlainWasm{
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60,
+      0x00, 0x00, 0x02, 0x07, 0x01, 0x01, 0x70, 0x01, 0x66, 0x00, 0x00};
+  // (module
+  //   (import "wasmedge_zlib" "f" (func)))
+  std::array<WasmEdge::Byte, 35> PluginWasm{
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60,
+      0x00, 0x00, 0x02, 0x13, 0x01, 0x0d, 0x77, 0x61, 0x73, 0x6d, 0x65, 0x64,
+      0x67, 0x65, 0x5f, 0x7a, 0x6c, 0x69, 0x62, 0x01, 0x66, 0x00, 0x00};
+  Configure Conf;
+  Loader::Loader Loader(Conf);
+  Validator::Validator Validator(Conf);
+  Executor::Executor Executor(Conf);
+  Runtime::StoreManager First, Second;
+  uint32_t Ends = 0;
+  auto Owner = std::make_unique<Runtime::Instance::ModuleInstance>(
+      "p", &Ends, [](void *Data) { ++*static_cast<uint32_t *>(Data); });
+  ASSERT_TRUE(Owner->addHostFunc("f", std::make_unique<Nop>()));
+  ASSERT_TRUE(Executor.registerModule(First, *Owner));
+  ASSERT_TRUE(Owner->addHolder());
+  auto *const Provider = Owner.release();
+  Provider->terminate();
+  ASSERT_EQ(Ends, 0U);
+  EXPECT_EQ(First.getModuleListSize(), 0U);
+  ASSERT_TRUE(Second.registerModule(Provider, "p"));
+  ASSERT_TRUE(Second.registerModule(Provider, "wasmedge_zlib"));
+
+  const auto &Modules = Runtime::RefHeap::getGlobal()
+                            ->getController()
+                            ->getAllocator()
+                            .getModules();
+  const uint64_t Nodes = Modules.getNodeCount();
+  auto ExpectRefused = [&](Span<const Byte> Wasm) {
+    auto Mod = Loader.parseModule(Wasm);
+    ASSERT_TRUE(Mod);
+    ASSERT_TRUE(Validator.validate(**Mod));
+    auto Res = Executor.registerModule(Second, **Mod, "user");
+    ASSERT_FALSE(Res);
+    EXPECT_EQ(Res.error(), ErrCode::Value::ModuleReleased);
+    EXPECT_EQ(Provider->getNode()->Word.load().ImportPins, 1U);
+    EXPECT_EQ(Second.getModuleListSize(), 2U);
+    EXPECT_EQ(Modules.getNodeCount(), Nodes);
+  };
+  // 1. The provider has a plain name.
+  ExpectRefused(PlainWasm);
+  // 2. The provider has the name of an official plugin.
+  ExpectRefused(PluginWasm);
+
+  EXPECT_EQ(Ends, 0U);
+  Provider->releaseHolder();
+  EXPECT_EQ(Ends, 1U);
+  EXPECT_EQ(Second.getModuleListSize(), 0U);
+}
+
 TEST(ExecutorRegressionTest, Function) {
   // Test functions at the host boundary.
   //
