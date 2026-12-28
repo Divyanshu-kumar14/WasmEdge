@@ -371,7 +371,7 @@ Executor::asyncInvoke(const Runtime::Instance::FunctionInstance *FuncInst,
       // A host function can have no module.
       if (const auto *Mod = Func->getModule()) {
         auto &Held = const_cast<Runtime::Instance::ModuleInstance &>(*Mod);
-        Held.addHolder();
+        EXPECTED_TRY(Held.addHolder());
         Holder.reset(&Held);
       }
       return Call.reserveResults(&Ex, Func->getFuncType().getReturnTypes());

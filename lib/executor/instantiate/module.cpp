@@ -172,6 +172,11 @@ Executor::instantiate(Runtime::StoreManager &StoreMgr, const AST::Module &Mod,
   } else {
     ModInst = std::make_unique<Runtime::Instance::ModuleInstance>("");
   }
+  if (unlikely(ModInst->getNode() == nullptr)) {
+    spdlog::error(ErrCode::Value::AllocationFailed);
+    spdlog::error(ErrInfo::InfoAST(ASTNodeAttr::Module));
+    return Unexpect(ErrCode::Value::AllocationFailed);
+  }
 
   // A provider found in the store becomes a dependency of this instance.
   CoreModuleFinder ModuleFinder = [&StoreMgr,
@@ -182,7 +187,12 @@ Executor::instantiate(Runtime::StoreManager &StoreMgr, const AST::Module &Mod,
         ModName,
         [&ModInst](const ModuleInstance *Found) -> const ModuleInstance * {
           if (Found) {
-            ModInst->addDependency(*const_cast<ModuleInstance *>(Found));
+            if (auto Res = ModInst->addDependency(
+                    *const_cast<ModuleInstance *>(Found));
+                unlikely(!Res)) {
+              spdlog::error(Res.error());
+              return nullptr;
+            }
           }
           return Found;
         });

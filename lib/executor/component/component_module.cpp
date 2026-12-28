@@ -194,6 +194,10 @@ ComponentExecutor::instantiateModule(
     return Unexpect(Heap);
   }
   auto ModInst = std::make_unique<Runtime::Instance::ModuleInstance>("");
+  if (unlikely(ModInst->getNode() == nullptr)) {
+    spdlog::error(ErrCode::Value::AllocationFailed);
+    return Unexpect(ErrCode::Value::AllocationFailed);
+  }
   // A two-level import name resolves through the argument of the module
   // name, a core instance.
   Executor::CoreModuleFinder ModuleFinder = [&CompInst,

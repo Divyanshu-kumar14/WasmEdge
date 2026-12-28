@@ -894,7 +894,8 @@ struct wasm_func_t : public wasm::Func, public wasm_ref_base_t<wasm_func_t> {
     make_inst(s, ft, cb, env, fin);
   }
   // View of a function that an instance or the caller owns. The view keeps
-  // the instance that owns the module of the function alive.
+  // the instance that owns the module of the function alive. Leaves `funcref`
+  // null if it cannot, and checked() then drops the view.
   wasm_func_t(wasm::Store *s,
               WasmEdge::Runtime::Instance::FunctionInstance *fi) noexcept;
   ~wasm_func_t() noexcept;
@@ -1120,8 +1121,13 @@ wasm_func_t::wasm_func_t(
       owner = it->second;
       store->allocmgr.link(owner);
     } else {
-      held = const_cast<WasmEdge::Runtime::Instance::ModuleInstance *>(mod);
-      held->addHolder();
+      auto *const holding =
+          const_cast<WasmEdge::Runtime::Instance::ModuleInstance *>(mod);
+      if (!holding->addHolder()) {
+        funcref = WasmEdge::RefVariant();
+        return;
+      }
+      held = holding;
       if (store->instantiating > 0) {
         link_pending();
       }
@@ -1408,8 +1414,9 @@ make_funcref(wasm::Store *store,
   if (!store || !inst) {
     return nullptr;
   }
-  return wasm::own<wasm::Ref>(static_cast<wasm::Ref *>(
-      static_cast<wasm::Func *>(new (std::nothrow) wasm_func_t(store, inst))));
+  return wasm::own<wasm::Ref>(
+      static_cast<wasm::Ref *>(static_cast<wasm::Func *>(
+          wasm_func_t::checked(new (std::nothrow) wasm_func_t(store, inst)))));
 }
 
 // Retrieve the function instance from a wasm::Ref. Returns nullptr if the
@@ -3816,9 +3823,9 @@ wasm::ownvec<wasm::Extern> wasm::Instance::exports() const {
       if (!fi) {
         return wasm::ownvec<wasm::Extern>::make();
       }
-      v[i] = wasm::own<wasm::Extern>(
-          static_cast<wasm::Extern *>(static_cast<wasm::Func *>(
-              new (std::nothrow) wasm_func_t(self->store, fi))));
+      v[i] = wasm::own<wasm::Extern>(static_cast<wasm::Extern *>(
+          static_cast<wasm::Func *>(wasm_func_t::checked(
+              new (std::nothrow) wasm_func_t(self->store, fi)))));
       break;
     }
     case WasmEdge::ExternalType::Global: {

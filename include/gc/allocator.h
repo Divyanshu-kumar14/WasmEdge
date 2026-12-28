@@ -18,6 +18,7 @@
 #include "common/defines.h"
 #include "common/errcode.h"
 #include "common/types.h"
+#include "gc/moduleregistry.h"
 #include "gc/phase.h"
 #include "runtime/containerrecord.h"
 #include "runtime/refheap.h"
@@ -99,6 +100,8 @@ public:
   Allocator &operator=(const Allocator &) = delete;
 
   Controller &getController() const noexcept { return Ctrl; }
+  /// The nodes of the modules.
+  ModuleRegistry &getModules() noexcept { return Modules; }
 
   /// Replace the hooks. No cycle runs and no thread allocates meanwhile.
   void setHooks(Hooks H) noexcept;
@@ -439,6 +442,8 @@ private:
   /// Slot offset of the first published object, or 0. The objects link through
   /// `AllNext`.
   uint32_t AllHead = 0;
+
+  ModuleRegistry Modules;
 };
 
 /// RAII owner of the room for a fixed number of roots.

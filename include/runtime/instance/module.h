@@ -17,6 +17,7 @@
 #include "ast/module.h"
 #include "common/errcode.h"
 #include "gc/controller.h"
+#include "gc/moduleregistry.h"
 #include "runtime/hostfunc.h"
 #include "runtime/instance/data.h"
 #include "runtime/instance/elem.h"
@@ -24,9 +25,9 @@
 #include "runtime/instance/function.h"
 #include "runtime/instance/global.h"
 #include "runtime/instance/memory.h"
-#include "runtime/instance/reflifetime.h"
 #include "runtime/instance/table.h"
 #include "runtime/instance/tag.h"
+#include "runtime/refheap.h"
 #include "runtime/typetable.h"
 #include "system/allocator.h"
 
@@ -41,7 +42,6 @@
 #include <shared_mutex>
 #include <string>
 #include <type_traits>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -83,14 +83,18 @@ inline constexpr const bool IsInstanceV =
 class ComponentInstance;
 
 /// Module instances use a dependency-pinned lifetime: each importer pins the
-/// instances it imports from (see RefLifetime) and releases them when
+/// instances it imports from (see GC::ModuleGraph) and releases them when
 /// destroyed, so a heap instance torn down via terminate() is deleted only
-/// after its owner and all importers release.
+/// after its owner and all importers release. The collector owns the record of
+/// that lifetime, the node of the instance.
+///
+/// An instance that is made while the reference heap cannot start, or whose
+/// node cannot be allocated, has no node. It takes no pin and imports from no
+/// other instance, no store takes it, and terminate() deletes it at once.
 ///
 /// A stack- or member-allocated provider cannot be deferred by a pin, so it
 /// must outlive its importers: declare a host module before the VM or
-/// StoreManager that imports it. The destructor enforces this with
-/// assuming(!hasDependents()).
+/// StoreManager that imports it. The destructor asserts that no pin is left.
 class ModuleInstance {
 public:
   /// `Finalizer` runs in the destructor, on any thread that drops the last
@@ -101,42 +105,67 @@ public:
   ///
   /// The same limits apply to the destructors of the host functions of the
   /// instance. So a host function must not own a VM or an executor: the process
-  /// aborts if `terminate` destroys the function.
+  /// aborts if the end of the instance destroys the function.
   ModuleInstance(std::string_view Name, void *Data = nullptr,
                  std::function<void(void *)> Finalizer = nullptr)
-      : ModName(Name), HostData(Data), HostDataFinalizer(Finalizer) {}
+      : NodeOwner(this), ModName(Name), HostData(Data),
+        HostDataFinalizer(Finalizer) {}
   virtual ~ModuleInstance() noexcept {
+    const GC::FinalizerScope Finalizing;
     // Fallback for instances torn down outside terminate() (e.g.
     // stack-allocated).
-    const GC::FinalizerScope Finalizing;
     unlinkAllStores();
-    assuming(!Life.hasDependents());
+    auto *const Node = NodeOwner.getNode();
+    if (Node != nullptr) {
+      NodeOwner.getRegistry()->beginDelete(*Node);
+    }
     if (HostDataFinalizer.operator bool()) {
       HostDataFinalizer(HostData);
     }
-    releaseProviders();
+    OwnedElemInsts.clear();
+    OwnedGlobInsts.clear();
+    OwnedTabInsts.clear();
+    OwnedFuncInsts.clear();
+    OwnedExceptionInsts.clear();
+    OwnedTagInsts.clear();
+    if (Node != nullptr) {
+      endNode(*Node);
+    }
   }
 
   void terminate() noexcept {
     unlinkAllStores();
-    if (Life.releaseOwner()) {
+    auto *const Node = NodeOwner.getNode();
+    if (Node == nullptr || NodeOwner.getRegistry()->releaseOwner(*Node)) {
       const GC::FinalizerScope Finalizing;
       delete this;
     }
   }
 
   /// Keep a heap instance alive for a holder outside the store, such as a
-  /// host reference to one of its functions.
-  void addHolder() noexcept { Life.addDependent(); }
+  /// host reference to one of its functions. Fails with RuntimeInitFailed if
+  /// the instance has no node, or with ModulePinLimit if it has too many pins.
+  Expect<void> addHolder() noexcept {
+    auto *const Node = NodeOwner.getNode();
+    if (unlikely(Node == nullptr)) {
+      return Unexpect(ErrCode::Value::RuntimeInitFailed);
+    }
+    return NodeOwner.getRegistry()->addHolder(*Node);
+  }
 
-  /// Release a holder. Deletes the instance if its owner terminated it and no
-  /// holder or importer remains.
+  /// Release a holder that `addHolder` added. Deletes the instance if its owner
+  /// terminated it and no holder or importer remains.
   void releaseHolder() noexcept {
-    if (Life.releaseDependent()) {
+    auto *const Node = NodeOwner.getNode();
+    assuming(Node != nullptr);
+    if (NodeOwner.getRegistry()->releaseDependent(*Node)) {
       const GC::FinalizerScope Finalizing;
       delete this;
     }
   }
+
+  /// The node of this instance, or null if it has none.
+  const GC::ModuleNode *getNode() const noexcept { return NodeOwner.getNode(); }
 
   /// Mark this module instance finalized (immutable). Idempotent, thread-safe.
   void finalizeInstantiation() const noexcept {
@@ -266,8 +295,12 @@ public:
                            std::unique_ptr<HostFunctionBase> &&Func) {
     std::unique_lock Lock(Mutex);
     return unsafeAddHostFunc(
-        Name, Func->getDefinedType(), [&](uint32_t TypeIdx) {
-          return FunctionInstance::create(this, TypeIdx, std::move(Func));
+        Name, Func->getDefinedType(),
+        [&](uint32_t TypeIdx) -> Expect<UniqueHeapPtr<FunctionInstance>> {
+          EXPECTED_TRY(auto Inst, FunctionInstance::create(this, TypeIdx,
+                                                           std::move(Func)));
+          setNodeIndex(*Inst);
+          return Inst;
         });
   }
   Expect<void> addHostFunc(std::string_view Name,
@@ -277,7 +310,7 @@ public:
     return unsafeAddHostFunc(
         Name, Func->getHostFunc().getDefinedType(),
         [&](uint32_t TypeIdx) -> Expect<UniqueHeapPtr<FunctionInstance>> {
-          Func->linkDefinedType(this, TypeIdx);
+          linkFunction(*Func, TypeIdx);
           return std::move(Func);
         });
   }
@@ -452,6 +485,7 @@ protected:
     }
     EXPECTED_TRY(auto Inst,
                  FunctionInstance::create(this, std::forward<Args>(Values)...));
+    setNodeIndex(*Inst);
     OwnedFuncInsts.push_back(std::move(Inst));
     FuncInsts.push_back(OwnedFuncInsts.back().get());
     return {};
@@ -512,7 +546,7 @@ protected:
         unlikely(!Res)) {
       return unsafeRecordHostAddError(Res.error());
     }
-    Func->linkDefinedType(this, static_cast<uint32_t>(Types.size()) - 1);
+    linkFunction(*Func, static_cast<uint32_t>(Types.size()) - 1);
     unsafeImportInstance(FuncInsts, Func);
     return {};
   }
@@ -858,6 +892,10 @@ protected:
     return nullptr;
   }
 
+  /// Owner of the node. The first data member, so that its destructor, which
+  /// frees the node, runs last.
+  GC::ModuleNodeOwner NodeOwner;
+
   /// \name Data for compiled functions.
   /// @{
 #if WASMEDGE_ALLOCATOR_IS_STABLE
@@ -962,35 +1000,53 @@ protected:
     }
   }
 
-  void addDependency(ModuleInstance &Provider) {
-    std::unique_lock Lock(Mutex);
-    if (Providers.insert(&Provider).second) {
-      Provider.Life.addDependent();
+  /// Keep `Provider`, another instance, alive until this one ends. Only the
+  /// thread that instantiates this instance calls it. Fails with
+  /// RuntimeInitFailed if one of the two has no node, with AllocationFailed,
+  /// with ModuleReleased if the owner terminated `Provider`, or with
+  /// ModulePinLimit if `Provider` has too many pins. A failure adds nothing.
+  Expect<void> addDependency(ModuleInstance &Provider) noexcept {
+    auto *const Node = NodeOwner.getNode();
+    auto *const Other = Provider.NodeOwner.getNode();
+    if (unlikely(Node == nullptr || Other == nullptr)) {
+      return Unexpect(ErrCode::Value::RuntimeInitFailed);
     }
+    auto &Registry = *NodeOwner.getRegistry();
+    EXPECTED_TRY(Registry.reserveEdges(*Node, 1));
+    return Registry.addEdge(*Node, *Other);
   }
 
-  /// Release the providers, and delete each one that has no pin and no owner
-  /// left. The instance whose destructor started the cascade has the list of
-  /// them. A listed provider hands its own providers to that instance, which
-  /// deletes them after it, so a deep chain does not recurse.
-  void releaseProviders() noexcept {
-    ModuleInstance &First = Cascade != nullptr ? *Cascade : *this;
-    {
-      std::shared_lock Lock(Mutex);
-      for (auto *Provider : Providers) {
-        if (Provider->Life.releaseDependent()) {
-          Provider->NextEnded = std::exchange(First.NextEnded, Provider);
-        }
-      }
-    }
-    if (Cascade != nullptr) {
+  /// Make `Func` a function of this instance with the type index `TypeIdx`.
+  void linkFunction(FunctionInstance &Func, uint32_t TypeIdx) noexcept {
+    Func.linkDefinedType(this, TypeIdx);
+    setNodeIndex(Func);
+  }
+
+  /// Write the index of the node, or 0 for no node, in the slot of `Func`.
+  void setNodeIndex(const FunctionInstance &Func) noexcept {
+    const auto *Node = NodeOwner.getNode();
+    auto *Header = RefHeap::getGlobal()->getHeader(Func.getHeapOffset());
+    assuming(Header != nullptr);
+    Header->GrayNext.store(Node != nullptr ? Node->Index : 0,
+                           std::memory_order_seq_cst);
+  }
+
+  /// End the module of `Node`, the node of this instance, and delete each
+  /// provider that has no pin and no owner left. The instance whose destructor
+  /// started the cascade has the list of them. A listed provider hands its own
+  /// providers to that instance, which deletes them after it, so a deep chain
+  /// does not recurse.
+  void endNode(GC::ModuleNode &Node) noexcept {
+    auto &First = Node.Cascade != nullptr ? *Node.Cascade : Node;
+    NodeOwner.getRegistry()->endModule(Node, First.NextEnded);
+    if (Node.Cascade != nullptr) {
       return;
     }
-    while (NextEnded != nullptr) {
-      auto *const Ended = NextEnded;
-      NextEnded = std::exchange(Ended->NextEnded, nullptr);
-      Ended->Cascade = this;
-      delete Ended;
+    while (Node.NextEnded != nullptr) {
+      auto *const Ended = Node.NextEnded;
+      Node.NextEnded = std::exchange(Ended->NextEnded, nullptr);
+      Ended->Cascade = &Node;
+      delete Ended->Mod;
     }
   }
 
@@ -1058,18 +1114,6 @@ protected:
   mutable std::atomic<bool> InstantiateFinalized{false};
   /// The first error of `addHostFunc`.
   std::optional<ErrCode> HostAddError;
-
-  /// Intrusive lifetime: owner flag plus importer count, packed into one
-  /// atomic.
-  RefLifetime Life;
-  /// Provider instances this module imported from; each holds one dependent
-  /// pin, released when this module is destroyed.
-  std::unordered_set<ModuleInstance *> Providers;
-  /// Links the ended providers of a cascade, which starts at the instance whose
-  /// destructor runs it.
-  ModuleInstance *NextEnded = nullptr;
-  /// The instance that deletes this one in its cascade, if any.
-  ModuleInstance *Cascade = nullptr;
 };
 
 } // namespace Instance

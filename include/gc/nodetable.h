@@ -24,7 +24,11 @@
 #include <new>
 #include <utility>
 
-namespace WasmEdge::GC {
+namespace WasmEdge {
+
+struct LayoutDigest;
+
+namespace GC {
 
 /// Id of an entry in a node table. Index 0 and generation 0 name no entry.
 template <unsigned IndexBits, unsigned GenerationBits> struct NodeId {
@@ -192,6 +196,8 @@ public:
   }
 
 private:
+  friend struct WasmEdge::LayoutDigest;
+
   static constexpr uint32_t kChunkCount =
       static_cast<uint32_t>(IdT::kIndexCount / kChunkEntries);
   static constexpr uint64_t kDirectoryBytes =
@@ -208,4 +214,5 @@ private:
   EntryT *FreeList = nullptr;
 };
 
-} // namespace WasmEdge::GC
+} // namespace GC
+} // namespace WasmEdge

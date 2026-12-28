@@ -90,9 +90,14 @@ public:
     return registerModule(ModInst, ModInst->getModuleName());
   }
 
-  /// Register a module instance in this store under the given alias name.
+  /// Register a module instance in this store under the given alias name. Fails
+  /// with RuntimeInitFailed if the instance has no node, and with
+  /// ModuleNameConflict if the name is taken.
   Expect<void> registerModule(const Instance::ModuleInstance *ModInst,
                               std::string_view Name) {
+    if (unlikely(ModInst->getNode() == nullptr)) {
+      return Unexpect(ErrCode::Value::RuntimeInitFailed);
+    }
     std::unique_lock Lock(Mutex);
     auto Iter = NamedMod.find(Name);
     if (unlikely(Iter != NamedMod.cend())) {

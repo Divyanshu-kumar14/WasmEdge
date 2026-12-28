@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <thread>
 #include <vector>
@@ -511,8 +512,7 @@ TEST(GCModuleNodeTest, EdgesPinOnce) {
   //   3.  In a diamond, the end of an importer lowers each count by one.
   //   4.  The end of a chain ends each released provider once.
 
-  // 1. Two edges to one provider are one edge with one pin. 2. More room keeps
-  // the edges.
+  // 1. Two edges to one provider are one edge with one pin.
   {
     Graph G;
     auto *Importer = makeNode(G);
@@ -522,6 +522,7 @@ TEST(GCModuleNodeTest, EdgesPinOnce) {
     EXPECT_EQ(Importer->Providers, std::vector<Graph::Node *>{Provider});
     EXPECT_EQ(Provider->Word.load().ImportPins, 1U);
 
+    // 2. More room keeps the edges.
     const auto *Room = Importer->Providers.data();
     EXPECT_TRUE(G.reserveEdges(*Importer, 1));
     EXPECT_EQ(Importer->Providers.data(), Room);
@@ -846,6 +847,68 @@ TEST(GCModuleNodeTest, AdmissionRacesOwnerRelease) {
         EXPECT_EQ(G.getNodeCount(), Added ? 2U : 1U);
         EXPECT_TRUE(G.releaseOwner(*Importer));
         EXPECT_EQ(endNode(G, *Importer).size(), Added ? 2U : 1U);
+        EXPECT_EQ(G.getPendingCount(), 0U);
+        EXPECT_EQ(G.getNodeCount(), 0U);
+      });
+}
+
+// Creates two nodes on two threads in a graph that has no chunk yet.
+template <typename GraphT> void raceGrowth(uint32_t Rounds) {
+  std::optional<GraphT> G;
+  typename GraphT::Node *A = nullptr;
+  typename GraphT::Node *B = nullptr;
+  runRace(
+      Rounds, [&]() { G.emplace(); }, [&]() { A = makeNode(*G); },
+      [&]() { B = makeNode(*G); },
+      [&]() {
+        ASSERT_TRUE(A != nullptr && B != nullptr);
+        EXPECT_EQ(A->Index + B->Index, 3U);
+        EXPECT_NE(A->Index, B->Index);
+        EXPECT_EQ(G->getNodeCount(), 2U);
+      });
+}
+
+TEST(GCModuleNodeTest, CreationsRaceGrowth) {
+  // Test two creations while the table needs a growth. Each one gets a node of
+  // its own, also if both threads made a chunk. Best-effort race.
+  //   1.  The table has room for one chunk, so it drops the other one.
+  //   2.  The table takes both chunks.
+
+  // 1. The table has room for one chunk, so it drops the other one.
+  raceGrowth<Graph>(5000);
+
+  // 2. The table takes both chunks.
+  raceGrowth<GC::ModuleGraph<2, GC::NodeId<13, 2>>>(500);
+}
+
+TEST(GCModuleNodeTest, LastImportersRace) {
+  // Test two importers of one pending provider that end on two threads. Exactly
+  // one of them ends the provider. Best-effort race.
+  WideGraph G;
+  WideGraph::Node *First = nullptr;
+  WideGraph::Node *Second = nullptr;
+  std::atomic<uint32_t> Ended{0};
+  const auto End = [&](WideGraph::Node &Importer) {
+    EXPECT_TRUE(G.releaseOwner(Importer));
+    Ended += static_cast<uint32_t>(endNode(G, Importer).size());
+  };
+  runRace(
+      20000,
+      [&]() {
+        Ended.store(0);
+        First = makeNode(G);
+        Second = makeNode(G);
+        auto *Provider = makeNode(G);
+        ASSERT_TRUE(First != nullptr && Second != nullptr &&
+                    Provider != nullptr);
+        link(G, *First, {Provider});
+        link(G, *Second, {Provider});
+        EXPECT_FALSE(G.releaseOwner(*Provider));
+        EXPECT_EQ(G.getPendingCount(), 1U);
+      },
+      [&]() { End(*First); }, [&]() { End(*Second); },
+      [&]() {
+        EXPECT_EQ(Ended.load(), 3U);
         EXPECT_EQ(G.getPendingCount(), 0U);
         EXPECT_EQ(G.getNodeCount(), 0U);
       });

@@ -27,6 +27,8 @@
 #include "executor/stopstate.h"
 #include "gc/allocator.h"
 #include "gc/controller.h"
+#include "gc/lifetimeword.h"
+#include "gc/moduleregistry.h"
 #include "runtime/callingframe.h"
 #include "runtime/component/callingframe.h"
 #include "runtime/component/hostfunc.h"
@@ -155,25 +157,25 @@ struct LayoutDigest {
   /// Instances of modules, host functions, and references.
   static constexpr uint64_t getInstances(uint64_t H) noexcept {
     WASMEDGE_LAYOUT(
-        Runtime::Instance::ModuleInstance, offsetof(T, MemoryPtrs),
-        offsetof(T, MemorySizePtrs), offsetof(T, TableSizePtrs),
-        offsetof(T, TableRefPtrs), offsetof(T, GlobalPtrs), offsetof(T, ModCtx),
-        offsetof(T, Mutex), offsetof(T, ModName), offsetof(T, Types),
-        offsetof(T, OwnedTypes), offsetof(T, CanonTypeIds),
-        offsetof(T, OwnedFuncInsts), offsetof(T, OwnedTabInsts),
-        offsetof(T, OwnedMemInsts), offsetof(T, OwnedTagInsts),
-        offsetof(T, OwnedGlobInsts), offsetof(T, OwnedElemInsts),
-        offsetof(T, OwnedDataInsts), offsetof(T, OwnedExceptionInsts),
-        offsetof(T, FuncInsts), offsetof(T, TabInsts), offsetof(T, MemInsts),
-        offsetof(T, TagInsts), offsetof(T, GlobInsts), offsetof(T, ElemInsts),
-        offsetof(T, DataInsts), offsetof(T, ImpGlobalNum),
-        offsetof(T, ExpFuncs), offsetof(T, ExpTables), offsetof(T, ExpMems),
-        offsetof(T, ExpTags), offsetof(T, ExpGlobals), offsetof(T, StartFunc),
+        Runtime::Instance::ModuleInstance, offsetof(T, NodeOwner),
+        offsetof(T, MemoryPtrs), offsetof(T, MemorySizePtrs),
+        offsetof(T, TableSizePtrs), offsetof(T, TableRefPtrs),
+        offsetof(T, GlobalPtrs), offsetof(T, ModCtx), offsetof(T, Mutex),
+        offsetof(T, ModName), offsetof(T, Types), offsetof(T, OwnedTypes),
+        offsetof(T, CanonTypeIds), offsetof(T, OwnedFuncInsts),
+        offsetof(T, OwnedTabInsts), offsetof(T, OwnedMemInsts),
+        offsetof(T, OwnedTagInsts), offsetof(T, OwnedGlobInsts),
+        offsetof(T, OwnedElemInsts), offsetof(T, OwnedDataInsts),
+        offsetof(T, OwnedExceptionInsts), offsetof(T, FuncInsts),
+        offsetof(T, TabInsts), offsetof(T, MemInsts), offsetof(T, TagInsts),
+        offsetof(T, GlobInsts), offsetof(T, ElemInsts), offsetof(T, DataInsts),
+        offsetof(T, ImpGlobalNum), offsetof(T, ExpFuncs),
+        offsetof(T, ExpTables), offsetof(T, ExpMems), offsetof(T, ExpTags),
+        offsetof(T, ExpGlobals), offsetof(T, StartFunc),
         offsetof(T, WASIModInst), offsetof(T, FileSys),
         offsetof(T, LinkedStore), offsetof(T, HostData),
         offsetof(T, HostDataFinalizer), offsetof(T, InstantiateFinalized),
-        offsetof(T, HostAddError), offsetof(T, Life), offsetof(T, Providers),
-        offsetof(T, NextEnded), offsetof(T, Cascade));
+        offsetof(T, HostAddError));
     WASMEDGE_LAYOUT(Runtime::Instance::ModuleInstance::ModuleContext,
                     offsetof(T, Memories), offsetof(T, MemorySizes),
                     offsetof(T, TableRefs), offsetof(T, TableSizes),
@@ -323,7 +325,25 @@ struct LayoutDigest {
         offsetof(T, HostRoots), offsetof(T, ExceptionMtx),
         offsetof(T, Exceptions), offsetof(T, ContainerMtx),
         offsetof(T, ClaimCV), offsetof(T, Containers), offsetof(T, AllMtx),
-        offsetof(T, AllHead));
+        offsetof(T, AllHead), offsetof(T, Modules));
+    WASMEDGE_LAYOUT(GC::ModuleRegistry, offsetof(T, Graph));
+    WASMEDGE_LAYOUT(GC::ModuleRegistry::GraphT, offsetof(T, ReleaseMtx),
+                    offsetof(T, ReleaseOwner), offsetof(T, Table),
+                    offsetof(T, PendingHead), offsetof(T, NodeCount),
+                    offsetof(T, PendingCount));
+    WASMEDGE_LAYOUT(GC::ModuleNode, offsetof(T, Word), offsetof(T, Generation),
+                    offsetof(T, State), offsetof(T, Dead), offsetof(T, Index),
+                    offsetof(T, Holds), offsetof(T, Mod), offsetof(T, Mtx),
+                    offsetof(T, Providers), offsetof(T, PendingPrev),
+                    offsetof(T, PendingNext), offsetof(T, NextEnded),
+                    offsetof(T, Cascade), offsetof(T, NextFree));
+    WASMEDGE_LAYOUT(decltype(GC::ModuleNode::Word), T::kMaxPins);
+    WASMEDGE_LAYOUT(decltype(GC::ModuleRegistry::GraphT::Table),
+                    offsetof(T, Directory), offsetof(T, ChunkCount),
+                    offsetof(T, NextUnused), offsetof(T, FreeList),
+                    T::kChunkEntries);
+    WASMEDGE_LAYOUT(GC::ModuleNodeOwner, offsetof(T, Registry),
+                    offsetof(T, Node));
     WASMEDGE_LAYOUT(GC::Allocator::Hooks, offsetof(T, PreCycle),
                     offsetof(T, TracerPause), offsetof(T, PreTerminationCAS),
                     offsetof(T, SweepPause), offsetof(T, PressureRetry));

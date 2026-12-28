@@ -30,6 +30,8 @@
 
 namespace WasmEdge {
 
+struct LayoutDigest;
+
 namespace Runtime::Instance {
 class ModuleInstance;
 } // namespace Runtime::Instance
@@ -146,10 +148,12 @@ public:
   }
 
   /// Adds the edge from `Importer` to `Provider` with one import pin, unless it
-  /// exists. The caller reserved the room and keeps both modules alive. Returns
+  /// exists. The two modules differ, because a module never pins itself. The
+  /// caller reserved the room and keeps both modules alive. Returns
   /// `ModuleReleased` if the provider is not live and `ModulePinLimit` if its
   /// pin count is full. A failure changes nothing.
   Expect<void> addEdge(Node &Importer, Node &Provider) noexcept {
+    assuming(&Importer != &Provider);
     const ReleaseLock Lock(*this);
     if (Provider.State.load(std::memory_order_relaxed) != NodeState::Live) {
       return Unexpect(ErrCode::Value::ModuleReleased);
@@ -169,10 +173,12 @@ public:
   }
 
   /// Adds one import pin with no edge. The caller keeps the module alive, which
-  /// can be pending. Returns `ModulePinLimit` and changes nothing if the pin
-  /// count is full.
+  /// is live or pending. Returns `ModulePinLimit` and changes nothing if the
+  /// pin count is full.
   Expect<void> addHolder(Node &N) noexcept {
     const ReleaseLock Lock(*this);
+    assuming(N.State.load(std::memory_order_relaxed) == NodeState::Live ||
+             N.State.load(std::memory_order_relaxed) == NodeState::Pending);
     if (!N.Word.tryAdd(PinKind::Import)) {
       return Unexpect(ErrCode::Value::ModulePinLimit);
     }
@@ -185,9 +191,11 @@ public:
     const ReleaseLock Lock(*this);
     switch (N.Word.releaseOwner()) {
     case OwnerRelease::DeleteNow:
+      assuming(N.State.load(std::memory_order_relaxed) == NodeState::Live);
       N.State.store(NodeState::DeletingQueued, std::memory_order_release);
       return true;
     case OwnerRelease::Pending:
+      assuming(N.State.load(std::memory_order_relaxed) == NodeState::Live);
       N.State.store(NodeState::Pending, std::memory_order_release);
       linkPendingLocked(N);
       return false;
@@ -277,6 +285,8 @@ public:
   }
 
 private:
+  friend struct WasmEdge::LayoutDigest;
+
   /// RAII owner of the release lock.
   class ReleaseLock {
   public:
