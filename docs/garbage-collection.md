@@ -45,6 +45,14 @@ support the reference heap, `RefHeapFull` if there is not enough memory, or
 NULL, and `WasmEdge_ValueGenExternRef` gives a null reference. So a null result
 can mean that the reference heap did not start.
 
+The collector keeps a record for each module instance. If the reference heap
+cannot start, or if there is no memory for the record, a C++ module instance
+that you construct gets no record. It stays without one, also after the heap
+starts. No store takes such an instance, so you cannot register it, and no
+module can import from it. `Executor::registerModule` gives `RuntimeInitFailed`
+for it. The same applies to the built-in host modules of a C++ VM that gets no
+record.
+
 A C++ constructor cannot give an error. To get the error before you construct a
 VM or an executor, call `Runtime::RefHeap::tryGetGlobal`.
 
@@ -164,6 +172,18 @@ The finalizer of a module instance can run on any thread that releases the
 instance. It can start an execution. It cannot wait for an asynchronous
 execution, reset or delete a VM, or delete an executor. It must not wait for
 work of the host that needs the finalizer to return first.
+
+The destructors of the host functions of an instance have the same limits as its
+finalizer. This is true for each way in which the instance ends, also for a C++
+`delete` or a stack object. So a host function must not own a VM or an executor.
+
+A module instance keeps each provider, which is an instance that it imports
+from. A provider ends only after the finalizer and the host functions of each of
+its importers. If you release a provider while an importer exists, the
+finalizer of the provider runs later, on the thread that ends the last importer.
+This applies to a release with `WasmEdge_ModuleInstanceDelete` or with the C++
+function `terminate`. A C++ provider that you `delete`, or that is a stack object
+or a class member, must live longer than each of its importers.
 
 ### Code in a shared library
 
@@ -307,8 +327,9 @@ host copy.
 
 ### Build a plug-in
 
-The plug-in API version is 8. You must build each plug-in again, also a plug-in
-that uses only the C API. A plug-in in C must put
+The plug-in API version is 9. You must build each plug-in again, also a plug-in
+that uses only the C API. You must also build each C++ program that embeds the
+runtime again, with the headers of this version. A plug-in in C must put
 `WasmEdge_Plugin_RuntimeFields` at the end of its descriptor. A plug-in in C++
 needs no change in its source for this. Build a C++ plug-in with the headers of
 the same WasmEdge version, the same compiler family, the same C++ library, and

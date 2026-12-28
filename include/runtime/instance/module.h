@@ -85,16 +85,17 @@ class ComponentInstance;
 /// Module instances use a dependency-pinned lifetime: each importer pins the
 /// instances it imports from (see GC::ModuleGraph) and releases them when
 /// destroyed, so a heap instance torn down via terminate() is deleted only
-/// after its owner and all importers release. The collector owns the record of
-/// that lifetime, the node of the instance.
+/// after its owner, all importers, and all holders release. The collector owns
+/// the record of that lifetime, the node of the instance.
 ///
 /// An instance that is made while the reference heap cannot start, or whose
 /// node cannot be allocated, has no node. It takes no pin and imports from no
 /// other instance, no store takes it, and terminate() deletes it at once.
 ///
-/// A stack- or member-allocated provider cannot be deferred by a pin, so it
-/// must outlive its importers: declare a host module before the VM or
-/// StoreManager that imports it. The destructor asserts that no pin is left.
+/// A pin defers only terminate(). A provider that ends in another way, such as
+/// a stack object, a member, or a plain delete, must outlive its importers and
+/// holders: declare a host module before the VM or StoreManager that imports
+/// it. The destructor asserts that no pin is left.
 class ModuleInstance {
 public:
   /// `Finalizer` runs in the destructor, on any thread that drops the last
