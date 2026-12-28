@@ -76,7 +76,8 @@ WasmEdge_ModuleInstanceCreate(const WasmEdge_String ModuleName)
 /// the finalizer, this pointer will be passed as the argument to the finalizer
 /// function.
 /// \param Finalizer the function to finalize the host data. It can run on any
-/// thread that releases the instance. It can start executions, but it cannot
+/// thread that drops the last thing that keeps the instance, for example the
+/// thread that ends the last importer. It can start executions, but it cannot
 /// wait for an asynchronous one, and it cannot reset or delete a VM or delete
 /// an executor. It must not wait for work of the host that needs the finalizer
 /// to return first.

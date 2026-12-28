@@ -50,8 +50,17 @@ cannot start, or if there is no memory for the record, a C++ module instance
 that you construct gets no record. It stays without one, also after the heap
 starts. No store takes such an instance, so you cannot register it, and no
 module can import from it. `Executor::registerModule` gives `RuntimeInitFailed`
-for it. The same applies to the built-in host modules of a C++ VM that gets no
-record.
+for it. If the built-in host modules of a C++ VM get no record, the same applies
+to them.
+
+If the reference heap cannot start, `WasmEdge_ModuleInstanceCreate` and
+`WasmEdge_ModuleInstanceCreateWithData` give NULL. If only the record cannot be
+allocated, they give an instance with no record, and no store takes it.
+
+An instance with no record also refuses an asynchronous execution of its
+functions through an executor. The handle then has the error
+`RuntimeInitFailed`. The WebAssembly C API (`wasm.h`) gives no function object
+for a function of such an instance.
 
 A C++ constructor cannot give an error. To get the error before you construct a
 VM or an executor, call `Runtime::RefHeap::tryGetGlobal`.
@@ -179,13 +188,25 @@ finalizer. This is true for each way in which the instance ends, also for a C++
 
 A module instance keeps each provider, which is an instance that it imports
 from. A provider ends only after the finalizer and the host functions of each of
-its importers. An asynchronous execution of a function of an instance also keeps
-this instance. If you release a provider with `WasmEdge_ModuleInstanceDelete` or
-with the C++ function `terminate` while something keeps it, its finalizer runs
-later. It runs on the thread that drops the last thing that keeps the provider,
-which can be the thread that ends the last importer. A C++ provider that you
-`delete`, or that is a stack object or a class member, must live longer than each
-importer and each such execution.
+its importers. An asynchronous execution that you start with
+`WasmEdge_ExecutorAsyncInvoke` or with the C++ function `Executor::asyncInvoke`
+also keeps the instance of its function.
+
+If you release an instance with `WasmEdge_ModuleInstanceDelete` or with the C++
+function `terminate` while something keeps it, its finalizer runs later. It runs
+on the thread that drops the last thing that keeps the instance, which can be
+the thread that ends the last importer. A C++ instance that you `delete`, or
+that is a stack object or a class member, must live longer than each importer
+and each asynchronous execution of its functions.
+
+The asynchronous executions of a VM, such as `WasmEdge_VMAsyncExecute`,
+`WasmEdge_VMAsyncExecuteRegistered`, and the C++ function `VM::asyncExecute`, do
+not keep an instance. A VM owns its active instance, the instances of the Wasm
+modules that it registers, its built-in host modules, and its plug-in modules.
+It ends none of them while such an execution uses them. But it does not own an
+instance that you made and registered, for example with
+`WasmEdge_VMRegisterModuleFromImport`. Do not release such an instance while an
+asynchronous execution of the VM can use it.
 
 ### Code in a shared library
 
