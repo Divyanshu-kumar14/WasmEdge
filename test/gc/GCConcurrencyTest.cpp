@@ -598,10 +598,11 @@ TEST(GCConcurrencyTest, PlainDeletesDuringCycles) {
 TEST(GCConcurrencyTest, ImportRacesProviderRelease) {
   // Test a thread that instantiates an importer while another one terminates
   // the provider, which two stores list. The provider ends once in each case.
-  //   1. The importer works and keeps the provider until it ends.
-  //   2. The import is unknown.
   // Best-effort race. The delay of the release follows the last result, so that
   // the rounds stay near the point where the result changes.
+  //
+  //   1.  The importer works and keeps the provider until it ends.
+  //   2.  The import is unknown.
 
   // (module
   //   (import "p" "f" (func $f (result i32)))

@@ -153,6 +153,7 @@ void runRace(uint32_t Rounds, SetupT &&Setup, AT &&A, BT &&B,
 
 TEST(GCModuleNodeTest, WordCountsPins) {
   // Test the pin counts of the lifetime word.
+  //
   //   1.  A new word has only the owner.
   //   2.  Import and async pins count apart.
   //   3.  A full count refuses a pin and changes nothing.
@@ -228,6 +229,7 @@ TEST(GCModuleNodeTest, WordCountsPins) {
 
 TEST(GCModuleNodeTest, WordReleasesOwner) {
   // Test the release of the owner.
+  //
   //   1.  With no pin, the owner deletes now.
   //   2.  A second release is repeated.
   //   3.  A pin of either kind makes the release pending.
@@ -274,10 +276,12 @@ TEST(GCModuleNodeTest, WordReleasesOwner) {
 
 TEST(GCModuleNodeTest, WordReleasesPins) {
   // Test the release of pins.
+  //
   //   1.  With an owner, the fast path takes the last pin.
   //   2.  When pending, the fast path leaves the last pin.
-  //   3.  The slow path reports the delete only when it takes the last pin.
-  //   4.  The slow path reports no delete for an escaped module.
+  //   3.  The slow path takes the last pin and reports the delete.
+  //   4.  The slow path reports no delete while a pin is left.
+  //   5.  The slow path reports no delete for an escaped module.
 
   // 1. With an owner, the fast path takes the last pin.
   for (const auto Kind : {PinKind::Import, PinKind::Async}) {
@@ -313,7 +317,7 @@ TEST(GCModuleNodeTest, WordReleasesPins) {
     EXPECT_FALSE(S.hasPins());
   }
 
-  // 3. The slow path reports no delete while a pin is left.
+  // 4. The slow path reports no delete while a pin is left.
   {
     GC::LifetimeWord<> Word;
     EXPECT_TRUE(Word.tryAdd(PinKind::Import));
@@ -323,7 +327,7 @@ TEST(GCModuleNodeTest, WordReleasesPins) {
     EXPECT_EQ(Word.load().AsyncPins, 1U);
   }
 
-  // 4. The slow path reports no delete for an escaped module.
+  // 5. The slow path reports no delete for an escaped module.
   {
     GC::LifetimeWord<> Word;
     EXPECT_TRUE(Word.tryAdd(PinKind::Import));
@@ -341,6 +345,7 @@ TEST(GCModuleNodeTest, WordReleasesPins) {
 
 TEST(GCModuleNodeTest, TableReusesEntries) {
   // Test the reuse of entries.
+  //
   //   1.  The first entry has index 1 and generation 1.
   //   2.  A freed entry comes back with a new generation.
   //   3.  Growth keeps the indexes distinct and moves no entry.
@@ -391,6 +396,7 @@ TEST(GCModuleNodeTest, TableReusesEntries) {
 
 TEST(GCModuleNodeTest, TableAppendsChunks) {
   // Test growths that find chunks in the table.
+  //
   //   1.  Two growths made for an empty table append two chunks.
   //   2.  Two growths made after the directory exists append two chunks.
 
@@ -440,6 +446,7 @@ TEST(GCModuleNodeTest, TableAppendsChunks) {
 
 TEST(GCModuleNodeTest, TableRetiresEntries) {
   // Test the limits of the table.
+  //
   //   1.  A table with no index left is full.
   //   2.  An entry at the last generation is retired.
   //   3.  A debug build refuses to free a retired entry.
@@ -489,6 +496,7 @@ TEST(GCModuleNodeTest, TableRetiresEntries) {
 
 TEST(GCModuleNodeTest, TableDropsUnusedGrowth) {
   // Test a growth that the table does not need.
+  //
   //   1.  The second of two growths changes nothing.
   using Id = GC::NodeId<3, 2>;
   GC::NodeTable<TestEntry, Id> T;
@@ -519,6 +527,7 @@ TEST(GCModuleNodeTest, TableDropsUnusedGrowth) {
 
 TEST(GCModuleNodeTest, EdgesPinOnce) {
   // Test the edges and the pins that they hold.
+  //
   //   1.  Two edges to one provider are one edge with one pin.
   //   2.  More room keeps the edges.
   //   3.  In a diamond, the end of an importer lowers each count by one.
@@ -595,6 +604,7 @@ TEST(GCModuleNodeTest, EdgesPinOnce) {
 
 TEST(GCModuleNodeTest, AdmissionFailureChangesNothing) {
   // Test the failures of an admission.
+  //
   //   1.  A provider with a full count refuses an edge.
   //   2.  A pending provider refuses an edge.
   //   3.  A module with a full count refuses a holder.
@@ -660,6 +670,7 @@ TEST(GCModuleNodeTest, AdmissionFailureChangesNothing) {
 
 TEST(GCModuleNodeTest, ReleaseStates) {
   // Test the states after the releases of the owner and a holder.
+  //
   //   1.  With no pin, the owner release queues the delete.
   //   2.  With a holder, the last pin queues the delete.
   //   3.  Modules leave the pending list in any order.
@@ -731,6 +742,7 @@ TEST(GCModuleNodeTest, ReleaseStates) {
 
 TEST(GCModuleNodeTest, FreedNodeLosesItsId) {
   // Test the free and the reuse of a node.
+  //
   //   1.  The id of a freed node finds nothing.
   //   2.  The next node reuses the entry and keeps no old value.
   Graph G;
@@ -883,6 +895,7 @@ template <typename GraphT> void raceGrowth(uint32_t Rounds) {
 TEST(GCModuleNodeTest, CreationsRaceGrowth) {
   // Test two creations while the table needs a growth. Each one gets a node of
   // its own, also if both threads made a chunk. Best-effort race.
+  //
   //   1.  The table has room for one chunk, so it drops the other one.
   //   2.  The table takes both chunks.
 

@@ -338,8 +338,10 @@ TEST(ExecutorRegressionTest, Import) {
 
 TEST(ExecutorRegressionTest, ImportsPinProviderOnce) {
   // Test the import pins of a provider of two functions.
-  //   1. A module that imports both functions adds one pin.
-  //   2. The end of that importer removes the pin.
+  //
+  //   1.  A module that imports both functions adds one pin.
+  //   2.  The end of that importer removes the pin.
+  //
   // (module
   //   (import "p" "f" (func))
   //   (import "p" "g" (func)))
@@ -374,8 +376,11 @@ TEST(ExecutorRegressionTest, ReleasedProviderIsRefused) {
   // it, after another store took it. Each instantiation fails with
   // ModuleReleased, adds no pin, and leaves no module. The release of the
   // holder then deletes the provider once.
-  // 1. The provider has a plain name.
-  // 2. The provider has the name of an official plugin, which gets no stand-in.
+  //
+  //   1.  The provider has a plain name.
+  //   2.  The provider has the name of an official plugin, which gets no
+  //       stand-in.
+  //
   // (module
   //   (import "p" "f" (func)))
   std::array<WasmEdge::Byte, 23> PlainWasm{
@@ -430,6 +435,50 @@ TEST(ExecutorRegressionTest, ReleasedProviderIsRefused) {
   Provider->releaseHolder();
   EXPECT_EQ(Ends, 1U);
   EXPECT_EQ(Second.getModuleListSize(), 0U);
+}
+
+TEST(ExecutorRegressionTest, FailedImportReleasesPins) {
+  // Test a module that imports from a live provider first, and then from a
+  // released one that a holder keeps.
+  //
+  //   1.  The instantiation fails with ModuleReleased.
+  //   2.  The pin count of the live provider is as before.
+  //
+  // (module
+  //   (import "a" "f" (func))
+  //   (import "p" "f" (func)))
+  std::array<WasmEdge::Byte, 29> Wasm{
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04,
+      0x01, 0x60, 0x00, 0x00, 0x02, 0x0d, 0x02, 0x01, 0x61, 0x01,
+      0x66, 0x00, 0x00, 0x01, 0x70, 0x01, 0x66, 0x00, 0x00};
+  Configure Conf;
+  Loader::Loader Loader(Conf);
+  Validator::Validator Validator(Conf);
+  Executor::Executor Executor(Conf);
+  Runtime::Instance::ModuleInstance Live("a");
+  ASSERT_TRUE(Live.addHostFunc("f", std::make_unique<Nop>()));
+  Runtime::StoreManager Store;
+  ASSERT_TRUE(Executor.registerModule(Store, Live));
+  auto Owner = std::make_unique<Runtime::Instance::ModuleInstance>("p");
+  ASSERT_TRUE(Owner->addHostFunc("f", std::make_unique<Nop>()));
+  ASSERT_TRUE(Owner->addHolder());
+  auto *const Released = Owner.release();
+  Released->terminate();
+  ASSERT_TRUE(Store.registerModule(Released));
+  auto Mod = Loader.parseModule(Wasm);
+  ASSERT_TRUE(Mod);
+  ASSERT_TRUE(Validator.validate(**Mod));
+
+  // 1. The instantiation fails with ModuleReleased.
+  const auto &Word = Live.getNode()->Word;
+  const uint32_t Pins = Word.load().ImportPins;
+  auto Res = Executor.instantiateModule(Store, **Mod);
+  ASSERT_FALSE(Res);
+  EXPECT_EQ(Res.error(), ErrCode::Value::ModuleReleased);
+  // 2. The pin count of the live provider is as before.
+  EXPECT_EQ(Word.load().ImportPins, Pins);
+
+  Released->releaseHolder();
 }
 
 TEST(ExecutorRegressionTest, Function) {

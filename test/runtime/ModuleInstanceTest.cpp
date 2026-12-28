@@ -427,9 +427,12 @@ TEST(ModuleInstanceTest, FunctionSlotNamesNode) {
 }
 
 TEST(ModuleInstanceTest, DestructorOrder) {
-  // Test the order in which an importer and its provider end. The functions
-  // and tables of the importer outlive its finalizer, and the provider
-  // outlives them.
+  // Test the order in which an importer and its provider end.
+  //
+  //   1.  A released provider stays while its importer exists.
+  //   2.  The tables of the importer outlive its finalizer.
+  //   3.  The functions of the importer outlive its finalizer, and the provider
+  //       outlives them.
   std::vector<std::string> Events;
   bool HasEntries = false;
   const AST::TableType Type(kAnyRef, 1);
@@ -454,10 +457,13 @@ TEST(ModuleInstanceTest, DestructorOrder) {
       "f", std::make_unique<RecordingHost>(Events, "importer function")));
   ASSERT_TRUE(Importer->addDependency(*Provider));
 
+  // 1. A released provider stays while its importer exists.
   Provider->terminate();
   EXPECT_TRUE(Events.empty());
+  // 2. The tables of the importer outlive its finalizer.
   Importer->terminate();
   EXPECT_TRUE(HasEntries);
+  // 3. The functions outlive the finalizer, and the provider outlives them.
   EXPECT_EQ(Events, (std::vector<std::string>{
                         "importer finalizer", "importer function",
                         "provider finalizer", "provider function"}));
