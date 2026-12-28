@@ -179,11 +179,13 @@ finalizer. This is true for each way in which the instance ends, also for a C++
 
 A module instance keeps each provider, which is an instance that it imports
 from. A provider ends only after the finalizer and the host functions of each of
-its importers. If you release a provider while an importer exists, the
-finalizer of the provider runs later, on the thread that ends the last importer.
-This applies to a release with `WasmEdge_ModuleInstanceDelete` or with the C++
-function `terminate`. A C++ provider that you `delete`, or that is a stack object
-or a class member, must live longer than each of its importers.
+its importers. An asynchronous execution of a function of an instance also keeps
+this instance. If you release a provider with `WasmEdge_ModuleInstanceDelete` or
+with the C++ function `terminate` while something keeps it, its finalizer runs
+later. It runs on the thread that drops the last thing that keeps the provider,
+which can be the thread that ends the last importer. A C++ provider that you
+`delete`, or that is a stack object or a class member, must live longer than each
+importer and each such execution.
 
 ### Code in a shared library
 
