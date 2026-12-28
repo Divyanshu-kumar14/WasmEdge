@@ -45,6 +45,10 @@ public:
     bool hasPins() const noexcept { return ImportPins != 0 || AsyncPins != 0; }
   };
 
+  /// Gives the word the value of a new one. No other thread changes the word
+  /// during the call.
+  void reset() noexcept { Word.store(kOwner, std::memory_order_release); }
+
   Snapshot load() const noexcept {
     const uint64_t Bits = Word.load(std::memory_order_acquire);
     return {(Bits & kOwner) != 0,

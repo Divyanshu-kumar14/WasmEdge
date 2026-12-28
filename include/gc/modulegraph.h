@@ -24,7 +24,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
-#include <new>
 #include <thread>
 #include <vector>
 
@@ -319,7 +318,7 @@ private:
       return nullptr;
     }
     // A reused entry keeps the values of its last module.
-    new (&N->Word) LifetimeWord<PinBits>();
+    N->Word.reset();
     N->State.store(NodeState::Live, std::memory_order_release);
     N->Dead.store(false, std::memory_order_release);
     N->Holds = 0;

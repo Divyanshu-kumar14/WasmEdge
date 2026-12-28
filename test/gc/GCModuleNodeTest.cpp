@@ -156,6 +156,7 @@ TEST(GCModuleNodeTest, WordCountsPins) {
   //   1.  A new word has only the owner.
   //   2.  Import and async pins count apart.
   //   3.  A full count refuses a pin and changes nothing.
+  //   4.  A reset gives the content of a new word.
 
   // 1. A new word has only the owner.
   {
@@ -211,6 +212,17 @@ TEST(GCModuleNodeTest, WordCountsPins) {
     const auto S = Word.load();
     EXPECT_EQ(S.ImportPins, Kind == PinKind::Import ? 7U : 1U);
     EXPECT_EQ(S.AsyncPins, Kind == PinKind::Async ? 7U : 1U);
+  }
+
+  // 4. A reset gives the content of a new word.
+  {
+    GC::LifetimeWord<> Word;
+    EXPECT_TRUE(Word.tryAdd(PinKind::Import));
+    EXPECT_TRUE(Word.tryAdd(PinKind::Async));
+    Word.setEscaped();
+    EXPECT_EQ(Word.releaseOwner(), OwnerRelease::Pending);
+    Word.reset();
+    expectSame(Word.load(), GC::LifetimeWord<>().load());
   }
 }
 
