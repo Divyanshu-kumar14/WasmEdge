@@ -85,10 +85,11 @@ struct alignas(16) HeapHeader {
   uint32_t Length;
   /// Owner count of a SharedHeapPtr.
   std::atomic<uint32_t> RefCount{0};
-  /// Reserved for the garbage collector. The fields keep their place because
-  /// compiled code reads the header at fixed positions.
+  /// Slot offset of the next object of the all-object list of the collector.
   uint32_t AllNext;
-  uint32_t GrayNext;
+  /// In a struct or array slot, the link of the gray list of the collector. In
+  /// a function slot, the node index of its module, or 0 for no module.
+  std::atomic<uint32_t> GrayNext{0};
   /// Generation of the live object, or 0 while the slot is not live.
   std::atomic<uint32_t> Generation{0};
 };

@@ -296,7 +296,7 @@ void RefHeap::initHeader(uint8_t *Slot, HeapKind Kind, uint32_t Off,
   Header->TypeId = TypeId;
   Header->RefCount.store(1, std::memory_order_relaxed);
   Header->AllNext = 0;
-  Header->GrayNext = 0;
+  Header->GrayNext.store(0, std::memory_order_relaxed);
 }
 
 void RefHeap::endLive(uint64_t Off) noexcept {

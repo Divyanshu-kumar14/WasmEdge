@@ -636,8 +636,9 @@ void Allocator::finishEdges(const ContainerRecord &R) noexcept {
 void Allocator::pushGrayLocked(uint32_t SlotOff, HeapHeader &Header) noexcept {
   assuming(ownsGate());
   setColor(Header, Color::Gray);
-  Header.GrayNext = std::exchange(GrayHead, SlotOff);
-  if (Header.GrayNext == 0) {
+  const uint32_t Next = std::exchange(GrayHead, SlotOff);
+  Header.GrayNext.store(Next, std::memory_order_relaxed);
+  if (Next == 0) {
     WorkCV.notify_one();
   }
 }
@@ -699,7 +700,8 @@ bool Allocator::serveCycles(const WorkerSignals &S) noexcept {
 
 void Allocator::traceOne(GateLock &Lock) noexcept {
   auto &Header = Heap.getHeaderAt(GrayHead);
-  GrayHead = std::exchange(Header.GrayNext, 0);
+  GrayHead = Header.GrayNext.load(std::memory_order_relaxed);
+  Header.GrayNext.store(0, std::memory_order_relaxed);
   setColor(Header, MarkColor);
   ++ActiveTracers;
   if (GrayHead != 0) {
