@@ -9,24 +9,32 @@
 ///
 /// \file
 /// This file contains tests for the module nodes of the collector: the
-/// lifetime word and the node table.
+/// lifetime word, the node table, and the module graph.
 ///
 //===----------------------------------------------------------------------===//
 
 #include "gc/lifetimeword.h"
+#include "gc/modulegraph.h"
 #include "gc/nodetable.h"
 
 #include <gtest/gtest.h>
 
 #include <atomic>
 #include <cstdint>
+#include <initializer_list>
+#include <mutex>
 #include <set>
+#include <thread>
+#include <vector>
 
 namespace {
 
 using namespace WasmEdge;
+using GC::NodeState;
 using GC::OwnerRelease;
 using GC::PinKind;
+using Graph = GC::ModuleGraph<2, GC::NodeId<4, 3>>;
+using WideGraph = GC::ModuleGraph<30, GC::NodeId<32, 32>>;
 
 struct TestEntry {
   uint32_t Index;
@@ -45,6 +53,101 @@ template <typename TableT> TestEntry *growAndTake(TableT &Table) {
   }
   Table.growLocked(*Growth);
   return Table.takeLocked();
+}
+
+template <typename SnapshotT>
+void expectSame(const SnapshotT &A, const SnapshotT &B) {
+  EXPECT_EQ(A.Owner, B.Owner);
+  EXPECT_EQ(A.Escaped, B.Escaped);
+  EXPECT_EQ(A.Pending, B.Pending);
+  EXPECT_EQ(A.Closing, B.Closing);
+  EXPECT_EQ(A.ImportPins, B.ImportPins);
+  EXPECT_EQ(A.AsyncPins, B.AsyncPins);
+}
+
+// Creates a node with no module.
+template <typename GraphT> typename GraphT::Node *makeNode(GraphT &G) {
+  auto Res = G.createNode(nullptr);
+  EXPECT_TRUE(Res);
+  return Res ? *Res : nullptr;
+}
+
+// Adds an edge from `Importer` to each of `Providers`.
+template <typename GraphT>
+void link(GraphT &G, typename GraphT::Node &Importer,
+          std::initializer_list<typename GraphT::Node *> Providers) {
+  ASSERT_TRUE(
+      G.reserveEdges(Importer, static_cast<uint32_t>(Providers.size())));
+  for (auto *Provider : Providers) {
+    EXPECT_TRUE(G.addEdge(Importer, *Provider));
+  }
+}
+
+// Ends `First` and each node that this lets go. Returns their indexes in order.
+template <typename GraphT>
+std::vector<uint32_t> endNode(GraphT &G, typename GraphT::Node &First) {
+  std::vector<uint32_t> Indexes;
+  typename GraphT::Node *Ended = nullptr;
+  for (auto *N = &First; N != nullptr;) {
+    Indexes.push_back(N->Index);
+    G.beginDelete(*N);
+    G.endModule(*N, Ended);
+    G.endDelete(*N);
+    N = Ended;
+    if (N != nullptr) {
+      Ended = N->NextEnded;
+    }
+  }
+  return Indexes;
+}
+
+// Runs `Setup`, then `A` and `B` on two threads at about the same time, then
+// `Verify`, in each round. The threads swap `A` and `B` after each round. Ends
+// early after a failure.
+template <typename SetupT, typename AT, typename BT, typename VerifyT>
+void runRace(uint32_t Rounds, SetupT &&Setup, AT &&A, BT &&B,
+             VerifyT &&Verify) {
+  std::atomic<uint32_t> Started{0}, Arrived{0}, Finished{0};
+  std::atomic<bool> Stop{false};
+  const auto Run = [&](uint32_t Round, bool First) {
+    Arrived.fetch_add(1);
+    for (uint32_t Spins = 0; Arrived.load() < 2 * Round; ++Spins) {
+      if (Spins > 1000) {
+        std::this_thread::yield();
+      }
+    }
+    if (First) {
+      A();
+    } else {
+      B();
+    }
+  };
+  std::thread Other([&]() {
+    for (uint32_t Round = 1;; ++Round) {
+      while (Started.load() != Round) {
+        if (Stop.load()) {
+          return;
+        }
+        std::this_thread::yield();
+      }
+      Run(Round, Round % 2 == 0);
+      Finished.store(Round);
+    }
+  });
+  for (uint32_t Round = 1; Round <= Rounds; ++Round) {
+    Setup();
+    if (testing::Test::HasFailure()) {
+      break;
+    }
+    Started.store(Round);
+    Run(Round, Round % 2 != 0);
+    while (Finished.load() != Round) {
+      std::this_thread::yield();
+    }
+    Verify();
+  }
+  Stop.store(true);
+  Other.join();
 }
 
 TEST(GCModuleNodeTest, WordCountsPins) {
@@ -228,6 +331,7 @@ TEST(GCModuleNodeTest, TableReusesEntries) {
   //   1.  The first entry has index 1 and generation 1.
   //   2.  A freed entry comes back with a new generation.
   //   3.  Growth keeps the indexes distinct and moves no entry.
+  //   4.  Index 0 names no entry.
   using Id = GC::NodeId<32, 32>;
   using Table = GC::NodeTable<TestEntry, Id>;
   static_assert(Table::kChunkEntries == 4096);
@@ -266,12 +370,66 @@ TEST(GCModuleNodeTest, TableReusesEntries) {
   EXPECT_EQ(Indexes.size(), 5001U);
   EXPECT_EQ(Indexes.count(0), 0U);
   EXPECT_EQ(T.get(1), First);
+
+  // 4. Index 0 names no entry, also with the generation of its chunk.
+  EXPECT_EQ(T.get(0)->Generation.load(), 1U);
+  EXPECT_EQ(T.find(Id{0, 1}), nullptr);
+}
+
+TEST(GCModuleNodeTest, TableAppendsChunks) {
+  // Test growths that find chunks in the table.
+  //   1.  Two growths made for an empty table append two chunks.
+  //   2.  Two growths made after the directory exists append two chunks.
+
+  // 1. Two growths made for an empty table append two chunks.
+  {
+    using Id = GC::NodeId<13, 2>;
+    using Table = GC::NodeTable<TestEntry, Id>;
+    static_assert(Table::kChunkEntries == 4096);
+    Table T;
+    auto First = T.makeGrowth();
+    auto Second = T.makeGrowth();
+    ASSERT_TRUE(First);
+    ASSERT_TRUE(Second);
+    T.growLocked(*First);
+    T.growLocked(*Second);
+    for (uint32_t I = 1; I < 2 * 4096; ++I) {
+      TestEntry *Entry = T.takeLocked();
+      ASSERT_NE(Entry, nullptr);
+      ASSERT_EQ(Entry->Index, I);
+      ASSERT_EQ(T.find(Id{I, 1}), Entry);
+    }
+    EXPECT_EQ(T.takeLocked(), nullptr);
+    EXPECT_TRUE(T.isFullLocked());
+  }
+
+  // 2. Two growths made after the directory exists append two chunks.
+  {
+    using Id = GC::NodeId<14, 2>;
+    GC::NodeTable<TestEntry, Id> T;
+    ASSERT_NE(growAndTake(T), nullptr);
+    auto Second = T.makeGrowth();
+    auto Third = T.makeGrowth();
+    ASSERT_TRUE(Second);
+    ASSERT_TRUE(Third);
+    T.growLocked(*Second);
+    T.growLocked(*Third);
+    for (uint32_t I = 2; I < 3 * 4096; ++I) {
+      TestEntry *Entry = T.takeLocked();
+      ASSERT_NE(Entry, nullptr);
+      ASSERT_EQ(Entry->Index, I);
+      ASSERT_EQ(T.find(Id{I, 1}), Entry);
+    }
+    EXPECT_EQ(T.takeLocked(), nullptr);
+    EXPECT_FALSE(T.isFullLocked());
+  }
 }
 
 TEST(GCModuleNodeTest, TableRetiresEntries) {
   // Test the limits of the table.
   //   1.  A table with no index left is full.
   //   2.  An entry at the last generation is retired.
+  //   3.  A debug build refuses to free a retired entry.
   using Id = GC::NodeId<3, 2>;
   using Table = GC::NodeTable<TestEntry, Id>;
   static_assert(Table::kChunkEntries == 8);
@@ -308,6 +466,12 @@ TEST(GCModuleNodeTest, TableRetiresEntries) {
   for (uint32_t Generation = 0; Generation <= 3; ++Generation) {
     EXPECT_EQ(T.find(Id{1, Generation}), nullptr);
   }
+
+  // 3. A debug build refuses to free a retired entry.
+#if !defined(NDEBUG) && GTEST_HAS_DEATH_TEST
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_DEATH(T.freeLocked(*First), "");
+#endif
 }
 
 TEST(GCModuleNodeTest, TableDropsUnusedGrowth) {
@@ -338,6 +502,353 @@ TEST(GCModuleNodeTest, TableDropsUnusedGrowth) {
   }
   EXPECT_EQ(T.takeLocked(), nullptr);
   EXPECT_TRUE(T.isFullLocked());
+}
+
+TEST(GCModuleNodeTest, EdgesPinOnce) {
+  // Test the edges and the pins that they hold.
+  //   1.  Two edges to one provider are one edge with one pin.
+  //   2.  More room keeps the edges.
+  //   3.  In a diamond, the end of an importer lowers each count by one.
+  //   4.  The end of a chain ends each released provider once.
+
+  // 1. Two edges to one provider are one edge with one pin. 2. More room keeps
+  // the edges.
+  {
+    Graph G;
+    auto *Importer = makeNode(G);
+    auto *Provider = makeNode(G);
+    ASSERT_TRUE(Importer != nullptr && Provider != nullptr);
+    link(G, *Importer, {Provider, Provider});
+    EXPECT_EQ(Importer->Providers, std::vector<Graph::Node *>{Provider});
+    EXPECT_EQ(Provider->Word.load().ImportPins, 1U);
+
+    const auto *Room = Importer->Providers.data();
+    EXPECT_TRUE(G.reserveEdges(*Importer, 1));
+    EXPECT_EQ(Importer->Providers.data(), Room);
+    EXPECT_TRUE(G.reserveEdges(*Importer, 100));
+    EXPECT_GE(Importer->Providers.capacity(), 101U);
+    EXPECT_EQ(Importer->Providers, std::vector<Graph::Node *>{Provider});
+    EXPECT_EQ(Provider->Word.load().ImportPins, 1U);
+  }
+
+  // 3. In a diamond, the end of an importer lowers each count by one.
+  {
+    Graph G;
+    auto *Top = makeNode(G);
+    auto *Left = makeNode(G);
+    auto *Right = makeNode(G);
+    auto *Bottom = makeNode(G);
+    ASSERT_TRUE(Top != nullptr && Left != nullptr && Right != nullptr &&
+                Bottom != nullptr);
+    link(G, *Left, {Bottom});
+    link(G, *Right, {Bottom});
+    link(G, *Top, {Left, Right});
+    EXPECT_EQ(Left->Word.load().ImportPins, 1U);
+    EXPECT_EQ(Right->Word.load().ImportPins, 1U);
+    EXPECT_EQ(Bottom->Word.load().ImportPins, 2U);
+
+    EXPECT_EQ(endNode(G, *Top).size(), 1U);
+    EXPECT_EQ(Left->Word.load().ImportPins, 0U);
+    EXPECT_EQ(Right->Word.load().ImportPins, 0U);
+    EXPECT_EQ(Bottom->Word.load().ImportPins, 2U);
+    EXPECT_EQ(endNode(G, *Left).size(), 1U);
+    EXPECT_EQ(Bottom->Word.load().ImportPins, 1U);
+    EXPECT_EQ(endNode(G, *Right).size(), 1U);
+    EXPECT_EQ(Bottom->Word.load().ImportPins, 0U);
+    EXPECT_EQ(Bottom->State.load(), NodeState::Live);
+    EXPECT_EQ(G.getNodeCount(), 1U);
+  }
+
+  // 4. The end of a chain ends each released provider once.
+  {
+    Graph G;
+    auto *Importer = makeNode(G);
+    auto *Middle = makeNode(G);
+    auto *Last = makeNode(G);
+    ASSERT_TRUE(Importer != nullptr && Middle != nullptr && Last != nullptr);
+    link(G, *Middle, {Last});
+    link(G, *Importer, {Middle});
+    const std::vector<uint32_t> Expected{Importer->Index, Middle->Index,
+                                         Last->Index};
+    EXPECT_FALSE(G.releaseOwner(*Last));
+    EXPECT_FALSE(G.releaseOwner(*Middle));
+    EXPECT_EQ(G.getPendingCount(), 2U);
+    ASSERT_TRUE(G.releaseOwner(*Importer));
+    EXPECT_EQ(endNode(G, *Importer), Expected);
+    EXPECT_EQ(G.getPendingCount(), 0U);
+    EXPECT_EQ(G.getNodeCount(), 0U);
+  }
+}
+
+TEST(GCModuleNodeTest, AdmissionFailureChangesNothing) {
+  // Test the failures of an admission.
+  //   1.  A provider with a full count refuses an edge.
+  //   2.  A pending provider refuses an edge.
+  //   3.  A module with a full count refuses a holder.
+  //   4.  A full table refuses a node.
+  Graph G;
+  auto *Importer = makeNode(G);
+  auto *Provider = makeNode(G);
+  ASSERT_TRUE(Importer != nullptr && Provider != nullptr);
+  ASSERT_TRUE(G.reserveEdges(*Importer, 1));
+  for (uint32_t I = 0; I < 3; ++I) {
+    EXPECT_TRUE(G.addHolder(*Provider));
+  }
+
+  // 1. A provider with a full count refuses an edge.
+  {
+    const auto Before = Provider->Word.load();
+    EXPECT_EQ(Before.ImportPins, 3U);
+    const auto Res = G.addEdge(*Importer, *Provider);
+    ASSERT_FALSE(Res);
+    EXPECT_EQ(Res.error(), ErrCode::Value::ModulePinLimit);
+    EXPECT_TRUE(Importer->Providers.empty());
+    expectSame(Provider->Word.load(), Before);
+  }
+
+  // 2. A pending provider refuses an edge, also with room for a pin.
+  {
+    EXPECT_FALSE(G.releaseOwner(*Provider));
+    EXPECT_FALSE(G.releaseDependent(*Provider));
+    const auto Before = Provider->Word.load();
+    EXPECT_EQ(Before.ImportPins, 2U);
+    const auto Res = G.addEdge(*Importer, *Provider);
+    ASSERT_FALSE(Res);
+    EXPECT_EQ(Res.error(), ErrCode::Value::ModuleReleased);
+    EXPECT_TRUE(Importer->Providers.empty());
+    expectSame(Provider->Word.load(), Before);
+    EXPECT_EQ(Provider->State.load(), NodeState::Pending);
+  }
+
+  // 3. A pending module takes a holder until its count is full.
+  {
+    EXPECT_TRUE(G.addHolder(*Provider));
+    const auto Before = Provider->Word.load();
+    EXPECT_EQ(Before.ImportPins, 3U);
+    const auto Res = G.addHolder(*Provider);
+    ASSERT_FALSE(Res);
+    EXPECT_EQ(Res.error(), ErrCode::Value::ModulePinLimit);
+    expectSame(Provider->Word.load(), Before);
+  }
+
+  // 4. A full table refuses a node.
+  {
+    for (uint32_t I = 3; I <= 15; ++I) {
+      ASSERT_NE(makeNode(G), nullptr);
+    }
+    EXPECT_EQ(G.getNodeCount(), 15U);
+    const auto Res = G.createNode(nullptr);
+    ASSERT_FALSE(Res);
+    EXPECT_EQ(Res.error(), ErrCode::Value::AllocationFailed);
+    EXPECT_EQ(G.getNodeCount(), 15U);
+    EXPECT_EQ(G.getPendingCount(), 1U);
+  }
+}
+
+TEST(GCModuleNodeTest, ReleaseStates) {
+  // Test the states after the releases of the owner and a holder.
+  //   1.  With no pin, the owner release queues the delete.
+  //   2.  With a holder, the last pin queues the delete.
+  //   3.  Modules leave the pending list in any order.
+  //   4.  An escaped module stays pending.
+  Graph G;
+
+  // 1. With no pin, the owner release queues the delete.
+  {
+    auto *N = makeNode(G);
+    ASSERT_NE(N, nullptr);
+    EXPECT_TRUE(G.releaseOwner(*N));
+    EXPECT_EQ(N->State.load(), NodeState::DeletingQueued);
+    EXPECT_EQ(G.getPendingCount(), 0U);
+    EXPECT_FALSE(G.releaseOwner(*N));
+    EXPECT_EQ(N->State.load(), NodeState::DeletingQueued);
+    EXPECT_EQ(endNode(G, *N).size(), 1U);
+  }
+
+  // 2. With a holder, the last pin queues the delete.
+  {
+    auto *N = makeNode(G);
+    ASSERT_NE(N, nullptr);
+    EXPECT_TRUE(G.addHolder(*N));
+    EXPECT_FALSE(G.releaseOwner(*N));
+    EXPECT_EQ(N->State.load(), NodeState::Pending);
+    EXPECT_EQ(G.getPendingCount(), 1U);
+    EXPECT_FALSE(G.releaseOwner(*N));
+    EXPECT_EQ(G.getPendingCount(), 1U);
+    EXPECT_TRUE(G.releaseDependent(*N));
+    EXPECT_EQ(N->State.load(), NodeState::DeletingQueued);
+    EXPECT_EQ(G.getPendingCount(), 0U);
+    EXPECT_EQ(endNode(G, *N).size(), 1U);
+  }
+  EXPECT_EQ(G.getNodeCount(), 0U);
+
+  // 3. Modules leave the pending list in any order.
+  {
+    std::vector<Graph::Node *> Nodes;
+    for (uint32_t I = 0; I < 3; ++I) {
+      Nodes.push_back(makeNode(G));
+      ASSERT_NE(Nodes.back(), nullptr);
+      EXPECT_TRUE(G.addHolder(*Nodes.back()));
+      EXPECT_FALSE(G.releaseOwner(*Nodes.back()));
+    }
+    EXPECT_EQ(G.getPendingCount(), 3U);
+    uint64_t Left = 3;
+    for (const uint32_t I : {1U, 0U, 2U}) {
+      EXPECT_TRUE(G.releaseDependent(*Nodes[I]));
+      EXPECT_EQ(G.getPendingCount(), --Left);
+      EXPECT_EQ(endNode(G, *Nodes[I]).size(), 1U);
+    }
+  }
+  EXPECT_EQ(G.getNodeCount(), 0U);
+
+  // 4. An escaped module stays pending. The graph frees its node.
+  {
+    auto *N = makeNode(G);
+    ASSERT_NE(N, nullptr);
+    EXPECT_TRUE(G.addHolder(*N));
+    N->Word.setEscaped();
+    EXPECT_FALSE(G.releaseOwner(*N));
+    EXPECT_FALSE(G.releaseDependent(*N));
+    EXPECT_FALSE(N->Word.load().hasPins());
+    EXPECT_EQ(N->State.load(), NodeState::Pending);
+    EXPECT_EQ(G.getPendingCount(), 1U);
+    EXPECT_EQ(G.getNodeCount(), 1U);
+  }
+}
+
+TEST(GCModuleNodeTest, FreedNodeLosesItsId) {
+  // Test the free and the reuse of a node.
+  //   1.  The id of a freed node finds nothing.
+  //   2.  The next node reuses the entry and keeps no old value.
+  Graph G;
+  int Storage = 0;
+  auto *Mod = static_cast<Runtime::Instance::ModuleInstance *>(
+      static_cast<void *>(&Storage));
+  auto *Provider = makeNode(G);
+  ASSERT_NE(Provider, nullptr);
+  const auto Created = G.createNode(Mod);
+  ASSERT_TRUE(Created);
+  auto *Old = *Created;
+  EXPECT_EQ(Old->Mod, Mod);
+  const uint32_t Index = Old->Index;
+  const uint32_t Generation = Old->Generation.load();
+  EXPECT_EQ(G.find({Index, Generation}), Old);
+
+  // 1. The id of a freed node finds nothing.
+  link(G, *Old, {Provider});
+  Old->Word.setEscaped();
+  Old->NextEnded = Provider;
+  Old->Cascade = Provider;
+  EXPECT_EQ(endNode(G, *Old).size(), 1U);
+  EXPECT_EQ(G.find({Index, Generation}), nullptr);
+  EXPECT_EQ(Old->State.load(), NodeState::Done);
+  EXPECT_TRUE(Old->Dead.load());
+  EXPECT_EQ(Old->Mod, nullptr);
+  EXPECT_EQ(G.getNodeCount(), 1U);
+
+  // 2. The next node reuses the entry and keeps no old value.
+  auto *New = makeNode(G);
+  ASSERT_EQ(New, Old);
+  EXPECT_EQ(New->Index, Index);
+  EXPECT_EQ(New->Generation.load(), Generation + 1);
+  EXPECT_EQ(G.find({Index, Generation}), nullptr);
+  EXPECT_EQ(G.find({Index, Generation + 1}), New);
+  expectSame(New->Word.load(), GC::LifetimeWord<2>().load());
+  EXPECT_EQ(New->State.load(), NodeState::Live);
+  EXPECT_FALSE(New->Dead.load());
+  EXPECT_EQ(New->Holds, 0U);
+  EXPECT_EQ(New->Mod, nullptr);
+  EXPECT_TRUE(New->Providers.empty());
+  EXPECT_EQ(New->PendingPrev, nullptr);
+  EXPECT_EQ(New->PendingNext, nullptr);
+  EXPECT_EQ(New->NextEnded, nullptr);
+  EXPECT_EQ(New->Cascade, nullptr);
+  EXPECT_EQ(G.getNodeCount(), 2U);
+}
+
+TEST(GCModuleNodeTest, OwnerReleaseRacesLastPin) {
+  // Test the owner release against the release of the last pin. Exactly one of
+  // them ends the node, and the other one reads no freed node. Best-effort
+  // race.
+  WideGraph G;
+  WideGraph::Node *N = nullptr;
+  std::atomic<uint32_t> Deletes{0};
+  runRace(
+      20000,
+      [&]() {
+        Deletes.store(0);
+        N = makeNode(G);
+        if (N != nullptr) {
+          EXPECT_TRUE(G.addHolder(*N));
+        }
+      },
+      [&]() {
+        if (G.releaseOwner(*N)) {
+          EXPECT_EQ(endNode(G, *N).size(), 1U);
+          ++Deletes;
+        }
+      },
+      [&]() {
+        if (G.releaseDependent(*N)) {
+          EXPECT_EQ(endNode(G, *N).size(), 1U);
+          ++Deletes;
+        }
+      },
+      [&]() {
+        EXPECT_EQ(Deletes.load(), 1U);
+        EXPECT_EQ(G.getNodeCount(), 0U);
+        EXPECT_EQ(G.getPendingCount(), 0U);
+      });
+}
+
+TEST(GCModuleNodeTest, AdmissionRacesOwnerRelease) {
+  // Test an admission against the unlink and the owner release of the provider.
+  // The importer misses the provider, or its edge keeps the provider until the
+  // importer ends. Best-effort race.
+  WideGraph G;
+  WideGraph::Node *Importer = nullptr;
+  WideGraph::Node *Provider = nullptr;
+  std::mutex StoreMtx;
+  bool Listed = false;
+  bool Added = false;
+  std::atomic<uint32_t> Ended{0};
+  runRace(
+      20000,
+      [&]() {
+        Listed = true;
+        Added = false;
+        Ended.store(0);
+        Importer = makeNode(G);
+        Provider = makeNode(G);
+        if (Importer != nullptr) {
+          EXPECT_TRUE(G.reserveEdges(*Importer, 1));
+        }
+      },
+      [&]() {
+        {
+          const std::lock_guard<std::mutex> Lock(StoreMtx);
+          Listed = false;
+        }
+        if (G.releaseOwner(*Provider)) {
+          Ended += static_cast<uint32_t>(endNode(G, *Provider).size());
+        }
+      },
+      [&]() {
+        const std::lock_guard<std::mutex> Lock(StoreMtx);
+        if (Listed) {
+          EXPECT_TRUE(G.addEdge(*Importer, *Provider));
+          Added = true;
+        }
+      },
+      [&]() {
+        EXPECT_EQ(Ended.load(), Added ? 0U : 1U);
+        EXPECT_EQ(G.getPendingCount(), Added ? 1U : 0U);
+        EXPECT_EQ(G.getNodeCount(), Added ? 2U : 1U);
+        EXPECT_TRUE(G.releaseOwner(*Importer));
+        EXPECT_EQ(endNode(G, *Importer).size(), Added ? 2U : 1U);
+        EXPECT_EQ(G.getPendingCount(), 0U);
+        EXPECT_EQ(G.getNodeCount(), 0U);
+      });
 }
 
 } // namespace

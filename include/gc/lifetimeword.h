@@ -56,7 +56,9 @@ public:
   }
 
   /// Adds one pin. Returns false and changes nothing if the count of `Kind` is
-  /// `kMaxPins`.
+  /// `kMaxPins`. The word does not check the pending flag. For an edge or an
+  /// async pin, the caller first refuses a module that is not live. A pin on a
+  /// pending word is added only under the release lock.
   [[nodiscard]] bool tryAdd(PinKind Kind) noexcept {
     uint64_t Old = Word.load(std::memory_order_acquire);
     do {

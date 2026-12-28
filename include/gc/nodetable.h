@@ -156,6 +156,7 @@ public:
   void freeLocked(EntryT &Entry) noexcept {
     const uint32_t Generation =
         Entry.Generation.load(std::memory_order_relaxed);
+    assuming(Generation != 0);
     if (Generation == IdT::kMaxGeneration) {
       Entry.Generation.store(0, std::memory_order_release);
       return;
@@ -176,10 +177,10 @@ public:
     return Chunk == nullptr ? nullptr : Chunk + Index % kChunkEntries;
   }
 
-  /// Returns the entry of `Id`, or null if its generation is 0 or not current.
-  /// The chunk of a non-zero generation must exist.
+  /// Returns the entry of `Id`, or null if its index or generation is 0 or its
+  /// generation is not current. Otherwise the chunk of the index must exist.
   EntryT *find(IdT Id) const noexcept {
-    if (Id.Generation == 0) {
+    if (Id.Index == 0 || Id.Generation == 0) {
       return nullptr;
     }
     EntryT *Entry = get(Id.Index);
