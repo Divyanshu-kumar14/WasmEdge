@@ -337,8 +337,9 @@ TEST(ExecutorRegressionTest, Import) {
 }
 
 TEST(ExecutorRegressionTest, ImportsPinProviderOnce) {
-  // Test a module that imports two functions of one provider. The import pins
-  // of the provider rise by one, and fall by one when the importer ends.
+  // Test the import pins of a provider of two functions.
+  //   1. A module that imports both functions adds one pin.
+  //   2. The end of that importer removes the pin.
   // (module
   //   (import "p" "f" (func))
   //   (import "p" "g" (func)))

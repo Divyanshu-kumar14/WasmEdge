@@ -595,27 +595,29 @@ TEST(GCConcurrencyTest, PlainDeletesDuringCycles) {
   });
 }
 
-// (module
-//   (import "p" "f" (func $f (result i32)))
-//   (func (export "run") (result i32) (call $f)))
-const std::array<Byte, 45> ImporterWasm{
-    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60,
-    0x00, 0x01, 0x7f, 0x02, 0x07, 0x01, 0x01, 0x70, 0x01, 0x66, 0x00, 0x00,
-    0x03, 0x02, 0x01, 0x00, 0x07, 0x07, 0x01, 0x03, 0x72, 0x75, 0x6e, 0x00,
-    0x01, 0x0a, 0x06, 0x01, 0x04, 0x00, 0x10, 0x00, 0x0b};
-
 TEST(GCConcurrencyTest, ImportRacesProviderRelease) {
   // Test a thread that instantiates an importer while another one terminates
-  // the provider, which two stores list. The importer works and keeps the
-  // provider until it ends, or the import is unknown. The provider ends once.
+  // the provider, which two stores list. The provider ends once in each case.
+  //   1. The importer works and keeps the provider until it ends.
+  //   2. The import is unknown.
   // Best-effort race. The delay of the release follows the last result, so that
   // the rounds stay near the point where the result changes.
+
+  // (module
+  //   (import "p" "f" (func $f (result i32)))
+  //   (func (export "run") (result i32) (call $f)))
+  const std::array<Byte, 45> ImporterWasm{
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60,
+      0x00, 0x01, 0x7f, 0x02, 0x07, 0x01, 0x01, 0x70, 0x01, 0x66, 0x00, 0x00,
+      0x03, 0x02, 0x01, 0x00, 0x07, 0x07, 0x01, 0x03, 0x72, 0x75, 0x6e, 0x00,
+      0x01, 0x0a, 0x06, 0x01, 0x04, 0x00, 0x10, 0x00, 0x0b};
   const QuietLog Quiet;
   GuestRunner R(Engine::Interpreter);
   Runtime::StoreManager First;
   const auto Mod = loadModule(ImporterWasm, Engine::Interpreter);
   ASSERT_NE(Mod, nullptr);
   std::chrono::microseconds Delay{0};
+  int Imported = 0, Unknown = 0;
   for (int Round = 0; Round < 500; ++Round) {
     std::atomic<uint32_t> Ends{0};
     auto Provider = std::make_unique<Runtime::Instance::ModuleInstance>(
@@ -652,16 +654,20 @@ TEST(GCConcurrencyTest, ImportRacesProviderRelease) {
     }
 
     if (Importer) {
+      ++Imported;
       EXPECT_EQ(Ends.load(), 0U);
       const auto Res = R.invoke(**Importer, "run");
       ASSERT_TRUE(Res);
       EXPECT_EQ(Res->at(0).first.get<uint32_t>(), 7U);
       Importer->reset();
     } else {
+      ++Unknown;
       EXPECT_EQ(Importer.error(), ErrCode::Value::UnknownImport);
     }
     ASSERT_EQ(Ends.load(), 1U);
   }
+  RecordProperty("ImportedRounds", Imported);
+  RecordProperty("UnknownImportRounds", Unknown);
 }
 
 TEST(GCConcurrencyTest, QueuedArgumentSurvives) {
