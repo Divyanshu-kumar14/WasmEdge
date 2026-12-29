@@ -1983,7 +1983,7 @@ TEST(GCAllocatorTest, BulkStoresShadeOldEntries) {
           Runtime::RefSlot::word((*Tab.getDataAddr())[I]), Olds[I].getOffset());
     }
     EXPECT_TRUE(Tab.fillRefs({}, 0, 2));
-    EXPECT_TRUE(Tab.setRefs(Nulls, 2, 0, 2));
+    EXPECT_TRUE(Tab.setRefs(Nulls, 2, 0, 2, nullptr));
   });
   for (const auto &Old : Olds) {
     EXPECT_TRUE(E.isLive(Old));

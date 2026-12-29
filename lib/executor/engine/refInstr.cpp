@@ -905,7 +905,8 @@ Expect<void> Executor::arrayInitElem(
         auto &Alloc = getAllocator();
         Runtime::RefSlot::copy(
             getRefSlot(Elems), Src, Cnt, isMarking(Alloc),
-            [&Alloc](uint64_t Old) noexcept { Alloc.shade(Old); });
+            [&Alloc](uint64_t Old) noexcept { Alloc.shade(Old); },
+            [](uint64_t) noexcept {});
       });
 }
 
@@ -932,9 +933,10 @@ Executor::arrayCopy(const Runtime::Instance::ModuleInstance *ModInst,
     return {};
   }
   auto &Alloc = getAllocator();
-  Runtime::RefSlot::copy(getRefSlot(Dst), getRefSlot(Src), Cnt,
-                         isMarking(Alloc),
-                         [&Alloc](uint64_t Old) noexcept { Alloc.shade(Old); });
+  Runtime::RefSlot::copy(
+      getRefSlot(Dst), getRefSlot(Src), Cnt, isMarking(Alloc),
+      [&Alloc](uint64_t Old) noexcept { Alloc.shade(Old); },
+      [](uint64_t) noexcept {});
   return {};
 }
 

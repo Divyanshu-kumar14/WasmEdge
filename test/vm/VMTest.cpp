@@ -942,7 +942,7 @@ TEST(VMTest, JITMode) {
 /// A host module "host" with a table "t" of two function references, a
 /// shared memory "m" of one page, and a function "wait" that calls `OnWait`.
 struct SegmentHost {
-  SegmentHost() {
+  SegmentHost() : Mod(*new Runtime::Instance::ModuleInstance("host")) {
     EXPECT_TRUE(Mod.addHostTable(
         "t", std::make_unique<Runtime::Instance::TableInstance>(
                  AST::TableType(TypeCode::FuncRef, 2))));
@@ -951,6 +951,9 @@ struct SegmentHost {
                  AST::MemoryType(1, 1, true))));
     EXPECT_TRUE(Mod.addHostFunc("wait", std::make_unique<Wait>(OnWait)));
   }
+  ~SegmentHost() { Mod.terminate(); }
+  SegmentHost(const SegmentHost &) = delete;
+  SegmentHost &operator=(const SegmentHost &) = delete;
 
   /// The function of the entry `Idx`, after a store gives one.
   const Runtime::Instance::FunctionInstance *waitForFunc(uint32_t Idx) {
@@ -979,7 +982,7 @@ struct SegmentHost {
   };
 
   std::function<void()> OnWait = [] {};
-  Runtime::Instance::ModuleInstance Mod{"host"};
+  Runtime::Instance::ModuleInstance &Mod;
 };
 
 TEST(VMTest, EarlyCallOfActiveSegment) {
@@ -1004,32 +1007,34 @@ TEST(VMTest, EarlyCallOfActiveSegment) {
       0x0b, 0x09, 0x07, 0x01, 0x00, 0x41, 0x00, 0x0b, 0x01, 0x01, 0x0c, 0x01,
       0x01, 0x0a, 0x08, 0x01, 0x06, 0x00, 0x10, 0x00, 0x23, 0x00, 0x0b, 0x0b,
       0x09, 0x01, 0x00, 0x41, 0x80, 0x80, 0x04, 0x0b, 0x01, 0x78};
-  SegmentHost Host;
-  std::atomic<bool> Entered{false}, Go{false};
-  Host.OnWait = [&] {
-    Entered.store(true);
-    while (!Go.load()) {
+  Subprocess::runWithPendingModules([&] {
+    SegmentHost Host;
+    std::atomic<bool> Entered{false}, Go{false};
+    Host.OnWait = [&] {
+      Entered.store(true);
+      while (!Go.load()) {
+        std::this_thread::yield();
+      }
+    };
+    VM::VM Machine(Configure{});
+    ASSERT_TRUE(Machine.registerModule(Host.Mod));
+    ASSERT_TRUE(Machine.loadWasm(Wasm));
+    ASSERT_TRUE(Machine.validate());
+    std::thread Caller([&] {
+      const auto *Func = Host.waitForFunc(0);
+      ASSERT_NE(Func, nullptr);
+      Executor::Executor Ex(Configure{});
+      const auto Res = Ex.invoke(Func, {}, {});
+      ASSERT_TRUE(Res);
+      EXPECT_EQ((*Res)[0].first.get<uint32_t>(), 42U);
+    });
+    EXPECT_FALSE(Machine.instantiate());
+    while (!Entered.load()) {
       std::this_thread::yield();
     }
-  };
-  VM::VM Machine(Configure{});
-  ASSERT_TRUE(Machine.registerModule(Host.Mod));
-  ASSERT_TRUE(Machine.loadWasm(Wasm));
-  ASSERT_TRUE(Machine.validate());
-  std::thread Caller([&] {
-    const auto *Func = Host.waitForFunc(0);
-    ASSERT_NE(Func, nullptr);
-    Executor::Executor Ex(Configure{});
-    const auto Res = Ex.invoke(Func, {}, {});
-    ASSERT_TRUE(Res);
-    EXPECT_EQ((*Res)[0].first.get<uint32_t>(), 42U);
+    Go.store(true);
+    Caller.join();
   });
-  EXPECT_FALSE(Machine.instantiate());
-  while (!Entered.load()) {
-    std::this_thread::yield();
-  }
-  Go.store(true);
-  Caller.join();
 }
 
 TEST(VMTest, EarlyCallThroughTable) {
@@ -1052,32 +1057,34 @@ TEST(VMTest, EarlyCallThroughTable) {
       0x00, 0x09, 0x0d, 0x02, 0x00, 0x41, 0x00, 0x0b, 0x01, 0x00, 0x00,
       0x41, 0x01, 0x0b, 0x01, 0x01, 0x0a, 0x0e, 0x02, 0x04, 0x00, 0x41,
       0x0b, 0x0b, 0x07, 0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b};
-  std::vector<RunMode> Modes{RunMode::Interpreter};
+  Subprocess::runWithPendingModules([&] {
+    std::vector<RunMode> Modes{RunMode::Interpreter};
 #ifdef WASMEDGE_USE_LLVM
-  Modes.push_back(RunMode::JIT);
+    Modes.push_back(RunMode::JIT);
 #endif
-  for (const auto Mode : Modes) {
-    SCOPED_TRACE(Mode == RunMode::JIT ? "JIT" : "interpreter");
-    for (int Run = 0; Run < 20; ++Run) {
-      SegmentHost Host;
-      Configure Conf;
-      Conf.getRuntimeConfigure().setRunMode(Mode);
-      VM::VM Machine(Conf);
-      ASSERT_TRUE(Machine.registerModule(Host.Mod));
-      ASSERT_TRUE(Machine.loadWasm(Wasm));
-      ASSERT_TRUE(Machine.validate());
-      std::thread Caller([&] {
-        const auto *Func = Host.waitForFunc(1);
-        ASSERT_NE(Func, nullptr);
-        Executor::Executor Ex(Conf);
-        const auto Res = Ex.invoke(Func, {}, {});
-        ASSERT_TRUE(Res);
-        EXPECT_EQ((*Res)[0].first.get<uint32_t>(), 11U);
-      });
-      EXPECT_TRUE(Machine.instantiate());
-      Caller.join();
+    for (const auto Mode : Modes) {
+      SCOPED_TRACE(Mode == RunMode::JIT ? "JIT" : "interpreter");
+      for (int Run = 0; Run < 20; ++Run) {
+        SegmentHost Host;
+        Configure Conf;
+        Conf.getRuntimeConfigure().setRunMode(Mode);
+        VM::VM Machine(Conf);
+        ASSERT_TRUE(Machine.registerModule(Host.Mod));
+        ASSERT_TRUE(Machine.loadWasm(Wasm));
+        ASSERT_TRUE(Machine.validate());
+        std::thread Caller([&] {
+          const auto *Func = Host.waitForFunc(1);
+          ASSERT_NE(Func, nullptr);
+          Executor::Executor Ex(Conf);
+          const auto Res = Ex.invoke(Func, {}, {});
+          ASSERT_TRUE(Res);
+          EXPECT_EQ((*Res)[0].first.get<uint32_t>(), 11U);
+        });
+        EXPECT_TRUE(Machine.instantiate());
+        Caller.join();
+      }
     }
-  }
+  });
 }
 
 TEST(VMTest, FailedSegmentBytesAreVisible) {
@@ -3484,65 +3491,73 @@ TEST(VMTest, SnapshotRacesTableGrow) {
       0x41, 0x01, 0xfc, 0x0f, 0x00, 0x1a, 0x41, 0x00, 0xd0, 0x70, 0x26, 0x00,
       0x41, 0x00, 0xd2, 0x00, 0x26, 0x00, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x22,
       0x00, 0x0d, 0x00, 0x0b, 0x0b};
-  Runtime::Instance::ModuleInstance Host("env");
-  ASSERT_TRUE(Host.addHostTable(
-      "table", std::make_unique<Runtime::Instance::TableInstance>(
-                   AST::TableType(TypeCode::FuncRef, 1, 100000))));
-  auto &Table = *Host.getTableInstances()[0];
-  VM::VM Snapped{Configure{}}, Grower{Configure{}};
-  for (auto *Machine : {&Snapped, &Grower}) {
-    ASSERT_TRUE(Machine->registerModule(Host));
-    ASSERT_TRUE(Machine->loadWasm(GrowWasm));
-    ASSERT_TRUE(Machine->validate());
-    ASSERT_TRUE(Machine->instantiate());
-  }
-  const auto Dir =
-      std::filesystem::temp_directory_path() / "wasmedge-vmtest-snapshot-race";
-  std::error_code Error;
-  std::filesystem::remove_all(Dir, Error);
-  ASSERT_TRUE(std::filesystem::create_directories(Dir, Error));
-  auto Grow = std::async(std::launch::async, [&] {
-    const std::array<ValVariant, 1> Args{uint32_t(2000)};
-    const std::array<ValType, 1> Types{ValType(TypeCode::I32)};
-    return Grower.execute("grow", Args, Types).has_value();
-  });
-  int Written = 0, Missed = 0;
-  for (int I = 0; I < 50 && (I < 5 || Grow.wait_for(std::chrono::seconds(0)) !=
-                                          std::future_status::ready);
-       ++I) {
-    const auto Path = Dir / ("snapshot-" + std::to_string(I) + ".core");
-    if (const auto Res = Snapped.snapshot(Path); !Res) {
-      EXPECT_EQ(Res.error(), ErrCode::Value::CoredumpAllocationFailed);
-      EXPECT_FALSE(std::filesystem::exists(Path));
-      ++Missed;
-      continue;
+  Subprocess::runWithPendingModules([&] {
+    const std::unique_ptr<Runtime::Instance::ModuleInstance,
+                          void (*)(Runtime::Instance::ModuleInstance *)>
+        HostOwner(
+            new Runtime::Instance::ModuleInstance("env"),
+            [](Runtime::Instance::ModuleInstance *Mod) { Mod->terminate(); });
+    auto &Host = *HostOwner;
+    ASSERT_TRUE(Host.addHostTable(
+        "table", std::make_unique<Runtime::Instance::TableInstance>(
+                     AST::TableType(TypeCode::FuncRef, 1, 100000))));
+    auto &Table = *Host.getTableInstances()[0];
+    VM::VM Snapped{Configure{}}, Grower{Configure{}};
+    for (auto *Machine : {&Snapped, &Grower}) {
+      ASSERT_TRUE(Machine->registerModule(Host));
+      ASSERT_TRUE(Machine->loadWasm(GrowWasm));
+      ASSERT_TRUE(Machine->validate());
+      ASSERT_TRUE(Machine->instantiate());
     }
-    ++Written;
-    const auto Dump = Loader::Loader(Configure{}).parseModule(Path);
-    ASSERT_TRUE(Dump);
-    const auto &Tables = (*Dump)->getTableSection().getContent();
-    ASSERT_EQ(Tables.size(), 1U);
-    const uint64_t Size = Tables[0].getTableType().getLimit().getMin();
-    EXPECT_GE(Size, 1U);
-    EXPECT_LE(Size, 2001U);
-    for (const auto &Section : (*Dump)->getCustomSections()) {
-      if (Section.getName() != "wasmedge.tables") {
+    const auto Dir = std::filesystem::temp_directory_path() /
+                     "wasmedge-vmtest-snapshot-race";
+    std::error_code Error;
+    std::filesystem::remove_all(Dir, Error);
+    ASSERT_TRUE(std::filesystem::create_directories(Dir, Error));
+    auto Grow = std::async(std::launch::async, [&] {
+      const std::array<ValVariant, 1> Args{uint32_t(2000)};
+      const std::array<ValType, 1> Types{ValType(TypeCode::I32)};
+      return Grower.execute("grow", Args, Types).has_value();
+    });
+    int Written = 0, Missed = 0;
+    for (int I = 0;
+         I < 50 && (I < 5 || Grow.wait_for(std::chrono::seconds(0)) !=
+                                 std::future_status::ready);
+         ++I) {
+      const auto Path = Dir / ("snapshot-" + std::to_string(I) + ".core");
+      if (const auto Res = Snapped.snapshot(Path); !Res) {
+        EXPECT_EQ(Res.error(), ErrCode::Value::CoredumpAllocationFailed);
+        EXPECT_FALSE(std::filesystem::exists(Path));
+        ++Missed;
         continue;
       }
-      // The entries are the last bytes: a null is 0, and a missing one is 2.
-      const auto &Content = Section.getContent();
-      ASSERT_GE(Content.size(), Size);
-      EXPECT_TRUE(std::all_of(Content.end() - static_cast<ptrdiff_t>(Size),
-                              Content.end(),
-                              [](Byte B) { return B == 0 || B == 2; }));
+      ++Written;
+      const auto Dump = Loader::Loader(Configure{}).parseModule(Path);
+      ASSERT_TRUE(Dump);
+      const auto &Tables = (*Dump)->getTableSection().getContent();
+      ASSERT_EQ(Tables.size(), 1U);
+      const uint64_t Size = Tables[0].getTableType().getLimit().getMin();
+      EXPECT_GE(Size, 1U);
+      EXPECT_LE(Size, 2001U);
+      for (const auto &Section : (*Dump)->getCustomSections()) {
+        if (Section.getName() != "wasmedge.tables") {
+          continue;
+        }
+        // The entries are the last bytes: a null is 0, and a missing one is 2.
+        const auto &Content = Section.getContent();
+        ASSERT_GE(Content.size(), Size);
+        EXPECT_TRUE(std::all_of(Content.end() - static_cast<ptrdiff_t>(Size),
+                                Content.end(),
+                                [](Byte B) { return B == 0 || B == 2; }));
+      }
     }
-  }
-  EXPECT_TRUE(Grow.get());
-  EXPECT_EQ(Table.getSize(), 2001U);
-  EXPECT_GT(Written, 0);
-  std::cout << "[          ] " << Missed << " of " << Written + Missed
-            << " snapshots wrote no file\n";
-  std::filesystem::remove_all(Dir, Error);
+    EXPECT_TRUE(Grow.get());
+    EXPECT_EQ(Table.getSize(), 2001U);
+    EXPECT_GT(Written, 0);
+    std::cout << "[          ] " << Missed << " of " << Written + Missed
+              << " snapshots wrote no file\n";
+    std::filesystem::remove_all(Dir, Error);
+  });
 }
 } // namespace
 

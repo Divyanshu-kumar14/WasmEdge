@@ -139,8 +139,14 @@ public:
   /// from the last one to the first if `Dst` is above `Src`, so the two ranges
   /// can overlap. The calling thread is a running mutator, after
   /// `prepareImport` or `prepareStore`.
+  ///
+  /// `From` is the owner of the container of `Src`, or null. Each reference
+  /// passes `markEscaped` before its store, except if `From` also owns this
+  /// container: a reference of another module passed the check when it entered
+  /// the module.
   WASMEDGE_EXPORT void copyRefs(RefVariant *Dst, const RefVariant *Src,
-                                uint64_t Count) noexcept;
+                                uint64_t Count,
+                                const Instance::ModuleInstance *From) noexcept;
   /// Store `New` in `Count` slots of the container from `Dst` on, each as by
   /// `storeRef`. The calling thread is a running mutator, after
   /// `prepareStore`.

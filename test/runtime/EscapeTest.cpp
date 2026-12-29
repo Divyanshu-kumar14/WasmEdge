@@ -15,16 +15,23 @@
 #include "runtime/escape.h"
 
 #include "ast/type.h"
+#include "executor/executor.h"
+#include "gc/controller.h"
 #include "gc/moduleregistry.h"
+#include "loader/loader.h"
 #include "runtime/callingframe.h"
 #include "runtime/hostfunc.h"
 #include "runtime/instance/module.h"
 #include "runtime/matcher.h"
 #include "runtime/refheap.h"
+#include "runtime/refslot.h"
+#include "runtime/storemgr.h"
+#include "validator/validator.h"
 
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <gtest/gtest.h>
 #include <memory>
 #include <optional>
@@ -37,8 +44,11 @@ namespace {
 using namespace WasmEdge;
 using Runtime::markEscaped;
 using Runtime::RefHeap;
+using Runtime::Instance::ElementInstance;
 using Runtime::Instance::FunctionInstance;
+using Runtime::Instance::GlobalInstance;
 using Runtime::Instance::ModuleInstance;
+using Runtime::Instance::TableInstance;
 
 class NopHost : public Runtime::HostFunction<NopHost> {
 public:
@@ -429,6 +439,189 @@ TEST(EscapeTest, ImportedHostFunctionHasNoNode) {
   markEscaped(RefVariant::makeFunc(Func->get()), nullptr);
   EXPECT_TRUE(isHandedOut(**Func));
   EXPECT_FALSE(isEscaped(Next));
+}
+
+TEST(EscapeTest, ContainerStores) {
+  // Test the check of each store of a function of the module A in a container.
+  //
+  //   1.  A container of the module B, or of no module, sets the flag of A. A
+  //       container of A does not.
+  //   2.  A copy between two containers of B skips the check. A copy from a
+  //       container of A to one of B does not.
+  const AST::TableType TabType(TypeCode::FuncRef, 2);
+  const AST::GlobalType GlobType(TypeCode::FuncRef, ValMut::Var);
+  using Store = std::function<void(const ModuleInstance *, RefVariant)>;
+  const std::array<std::pair<const char *, Store>, 8> Stores{
+      {{"setRefAddr",
+        [&](const ModuleInstance *Owner, RefVariant Ref) {
+          TableInstance Tab(Owner, TabType, RefVariant());
+          EXPECT_TRUE(Tab.setRefAddr(0, Ref));
+        }},
+       {"fillRefs",
+        [&](const ModuleInstance *Owner, RefVariant Ref) {
+          TableInstance Tab(Owner, TabType, RefVariant());
+          EXPECT_TRUE(Tab.fillRefs(Ref, 0, 2));
+        }},
+       {"growTable",
+        [&](const ModuleInstance *Owner, RefVariant Ref) {
+          TableInstance Tab(Owner, TabType, RefVariant());
+          EXPECT_TRUE(Tab.growTable(1, Ref));
+        }},
+       {"setRefs",
+        [&](const ModuleInstance *Owner, RefVariant Ref) {
+          TableInstance Tab(Owner, TabType, RefVariant());
+          const Span<const RefVariant> Refs(&Ref, 1);
+          EXPECT_TRUE(Tab.setRefs(Refs, 0, 0, 1, nullptr));
+        }},
+       {"setValue",
+        [&](const ModuleInstance *Owner, RefVariant Ref) {
+          GlobalInstance Glob(Owner, GlobType, RefVariant());
+          Glob.setValue(Ref);
+        }},
+       {"table",
+        [&](const ModuleInstance *Owner, RefVariant Ref) {
+          TableInstance Tab(Owner, TabType, Ref);
+        }},
+       {"global",
+        [&](const ModuleInstance *Owner, RefVariant Ref) {
+          GlobalInstance Glob(Owner, GlobType, Ref);
+        }},
+       {"element", [&](const ModuleInstance *Owner, RefVariant Ref) {
+          const std::array<RefVariant, 2> Refs{RefVariant(), Ref};
+          ElementInstance Elem(Owner, 0, TypeCode::FuncRef, Refs);
+        }}}};
+
+  // A container of B or of no module sets the flag, and one of A does not.
+  for (const auto &[Name, Run] : Stores) {
+    SCOPED_TRACE(Name);
+    for (const int Case : {0, 1, 2}) {
+      SCOPED_TRACE(Case);
+      ModuleInstance A("a");
+      ModuleInstance B("b");
+      const auto Ref = addFunc(A);
+      Run(std::array<const ModuleInstance *, 3>{&B, nullptr, &A}[Case], Ref);
+      EXPECT_EQ(isEscaped(A), Case != 2);
+      EXPECT_FALSE(isEscaped(B));
+    }
+  }
+
+  // Only a copy inside one module skips the check.
+  for (const bool Inside : {true, false}) {
+    SCOPED_TRACE(Inside);
+    ModuleInstance A("a");
+    ModuleInstance B("b");
+    const auto Ref = addFunc(A);
+    TableInstance Tab(&B, TabType, RefVariant());
+    ASSERT_TRUE(Tab.setRefs(Span<const RefVariant>(&Ref, 1), 0, 0, 1,
+                            Inside ? &B : &A));
+    EXPECT_EQ(isEscaped(A), !Inside);
+  }
+}
+
+TEST(EscapeTest, CopyChecksStoredValue) {
+  // Test a copy to a table while another thread swaps the first source entry
+  // between functions of two modules. This is a best-effort race.
+  //
+  //   1.  The module whose function the table got has the flag set.
+  constexpr uint32_t Rounds = 1000;
+  constexpr uint32_t Count = 256;
+  ModuleInstance B("b");
+  TableInstance Tab(&B, AST::TableType(TypeCode::FuncRef, Count), RefVariant());
+  for (uint32_t Round = 0; Round < Rounds; ++Round) {
+    ModuleInstance First("first");
+    ModuleInstance Second("second");
+    const std::array<RefVariant, 2> Refs{addFunc(First), addFunc(Second)};
+    std::array<RefVariant, Count> Source{Refs[0]};
+    std::atomic<bool> Started{false};
+    std::atomic<bool> Done{false};
+    std::thread Swapper([&]() {
+      for (uint32_t I = 1; !Done.load(std::memory_order_relaxed); ++I) {
+        Runtime::RefSlot::exchange(Runtime::RefSlot::word(Source[0]),
+                                   Refs[I % 2].getOffset());
+        Started.store(true, std::memory_order_relaxed);
+      }
+    });
+    while (!Started.load()) {
+      std::this_thread::yield();
+    }
+    const auto Res = Tab.setRefs(Source, 0, 0, Count, nullptr);
+    Done.store(true);
+    Swapper.join();
+    ASSERT_TRUE(Res);
+    const auto Stored = Tab.getRefAddr(0);
+    ASSERT_TRUE(Stored);
+    ASSERT_NE(Stored->getFuncInst(), nullptr);
+    ASSERT_TRUE(isEscaped(*Stored->getFuncInst()->getModule())) << Round;
+  }
+}
+
+TEST(EscapeTest, OwnStoresKeepFastDelete) {
+  // Test a module that keeps its functions in its own containers. It does not
+  // escape, so its release deletes it at once.
+  //
+  //   1.  A module with an active segment, table.init, table.copy, and
+  //       global.set.
+  //   2.  A host module with a finalizer.
+  auto *Heap = RefHeap::getGlobal();
+  ASSERT_NE(Heap, nullptr);
+  const auto &Modules = Heap->getController()->getAllocator().getModules();
+
+  // A module with an active segment, table.init, table.copy, and global.set.
+  {
+    // (module
+    //   (table $a 2 funcref)
+    //   (table $b 2 funcref)
+    //   (global $g (mut funcref) (ref.func $f))
+    //   (elem (table $a) (i32.const 0) func $f)
+    //   (elem $e func $f)
+    //   (func $f (export "run")
+    //     (table.init $a $e (i32.const 1) (i32.const 0) (i32.const 1))
+    //     (table.copy $b $a (i32.const 0) (i32.const 0) (i32.const 2))
+    //     (global.set $g (ref.func $f))))
+    const std::array<WasmEdge::Byte, 89> Wasm{
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60,
+        0x00, 0x00, 0x03, 0x02, 0x01, 0x00, 0x04, 0x07, 0x02, 0x70, 0x00, 0x02,
+        0x70, 0x00, 0x02, 0x06, 0x06, 0x01, 0x70, 0x01, 0xd2, 0x00, 0x0b, 0x07,
+        0x07, 0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x00, 0x09, 0x0d, 0x02, 0x02,
+        0x00, 0x41, 0x00, 0x0b, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x0a,
+        0x1c, 0x01, 0x1a, 0x00, 0x41, 0x01, 0x41, 0x00, 0x41, 0x01, 0xfc, 0x0c,
+        0x01, 0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x02, 0xfc, 0x0e, 0x01, 0x00,
+        0xd2, 0x00, 0x24, 0x00, 0x0b};
+    const Configure Conf;
+    auto Mod = Loader::Loader(Conf).parseModule(Wasm);
+    ASSERT_TRUE(Mod);
+    ASSERT_TRUE(Validator::Validator(Conf).validate(**Mod));
+    Executor::Executor Exec(Conf);
+    Runtime::StoreManager Store;
+    const auto Nodes = Modules.getNodeCount();
+    auto Inst = Exec.instantiateModule(Store, **Mod);
+    ASSERT_TRUE(Inst);
+    EXPECT_TRUE(Exec.invoke((*Inst)->findFuncExports("run"), {}, {}));
+    EXPECT_FALSE(isEscaped(**Inst));
+    EXPECT_EQ(Modules.getNodeCount(), Nodes + 1);
+    Inst->release()->terminate();
+    EXPECT_EQ(Modules.getNodeCount(), Nodes);
+  }
+
+  // A host module with a finalizer.
+  {
+    bool Ended = false;
+    auto *const Mod = new ModuleInstance(
+        "host", &Ended, [](void *Data) { *static_cast<bool *>(Data) = true; });
+    const auto Ref = addFunc(*Mod);
+    ASSERT_TRUE(Mod->addHostTable(
+        "t",
+        std::make_unique<TableInstance>(AST::TableType(TypeCode::FuncRef, 1))));
+    ASSERT_TRUE(Mod->addHostGlobal(
+        "g",
+        std::make_unique<GlobalInstance>(
+            AST::GlobalType(TypeCode::FuncRef, ValMut::Var), RefVariant())));
+    EXPECT_TRUE(Mod->findTableExports("t")->setRefAddr(0, Ref));
+    Mod->findGlobalExports("g")->setValue(Ref);
+    EXPECT_FALSE(isEscaped(*Mod));
+    Mod->terminate();
+    EXPECT_TRUE(Ended);
+  }
 }
 
 } // namespace

@@ -593,7 +593,7 @@ TEST(ModuleInstanceTest, FirstStoreRegistersTable) {
   const std::array<std::function<bool()>, 4> Setters{
       [&] { return Tab.setRefAddr(0, Ref).has_value(); },
       [&] {
-        return Tab.setRefs(Span<const RefVariant>(&Ref, 1), 1, 0, 1)
+        return Tab.setRefs(Span<const RefVariant>(&Ref, 1), 1, 0, 1, nullptr)
             .has_value();
       },
       [&] { return Tab.fillRefs(Ref, 0, 2).has_value(); },

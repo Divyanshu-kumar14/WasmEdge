@@ -4,6 +4,7 @@
 #include "gc/allocator.h"
 
 #include "gc/controller.h"
+#include "runtime/escape.h"
 #include "runtime/instance/elem.h"
 #include "runtime/instance/exception.h"
 #include "runtime/instance/global.h"
@@ -1083,11 +1084,24 @@ void ContainerRecord::storeRef(uint64_t *Slot, RefVariant New) noexcept {
 }
 
 void ContainerRecord::copyRefs(RefVariant *Dst, const RefVariant *Src,
-                               const uint64_t Count) noexcept {
+                               const uint64_t Count,
+                               const Instance::ModuleInstance *From) noexcept {
   auto *A = Alloc.load(std::memory_order_acquire);
-  RefSlot::copy(Dst, Src, Count,
-                A != nullptr && A->getPhase().Current == GC::Phase::Marking,
-                [A](uint64_t Old) noexcept { A->shade(Old); });
+  const auto Copy = [&](auto &&OnNew) noexcept {
+    RefSlot::copy(
+        Dst, Src, Count,
+        A != nullptr && A->getPhase().Current == GC::Phase::Marking,
+        [A](uint64_t Old) noexcept { A->shade(Old); }, OnNew);
+  };
+  if (From != nullptr && From == Owner) {
+    Copy([](uint64_t) noexcept {});
+    return;
+  }
+  Copy([this](uint64_t New) noexcept {
+    RefVariant Ref;
+    *RefSlot::word(Ref) = New;
+    markEscaped(Ref, Owner);
+  });
 }
 
 void ContainerRecord::fillRefs(RefVariant *Dst, const RefVariant New,

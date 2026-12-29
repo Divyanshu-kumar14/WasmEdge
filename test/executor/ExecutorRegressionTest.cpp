@@ -12,6 +12,8 @@
 ///
 //===----------------------------------------------------------------------===//
 
+#include "../common/subprocess.h"
+#include "escapehelpers.h"
 #include "segmenthelpers.h"
 
 #include "common/filesystem.h"
@@ -1420,48 +1422,52 @@ TEST(ExecutorRegressionTest, CallRefTypeCheck) {
       0x03, 0x00, 0x01, 0x74, 0x01, 0x01, 0x73, 0x02, 0x01, 0x75, 0x07, 0x04,
       0x01, 0x00, 0x01, 0x67};
 
-  std::vector<RunMode> Modes{RunMode::Interpreter};
+  Subprocess::runWithPendingModules([&] {
+    std::vector<RunMode> Modes{RunMode::Interpreter};
 #ifdef WASMEDGE_USE_LLVM
-  Modes.push_back(RunMode::JIT);
-  Modes.push_back(RunMode::LazyJIT);
+    Modes.push_back(RunMode::JIT);
+    Modes.push_back(RunMode::LazyJIT);
 #endif
-  for (const auto Mode : Modes) {
-    SCOPED_TRACE(static_cast<unsigned>(Mode));
-    Configure Conf;
-    Conf.getRuntimeConfigure().setRunMode(Mode);
-    VM::VM VM(Conf);
-    ASSERT_TRUE(VM.registerModule("A"sv, CalleeWasm));
-    ASSERT_TRUE(VM.loadWasm(CallerWasm));
-    ASSERT_TRUE(VM.validate());
-    ASSERT_TRUE(VM.instantiate());
+    for (const auto Mode : Modes) {
+      SCOPED_TRACE(static_cast<unsigned>(Mode));
+      Configure Conf;
+      Conf.getRuntimeConfigure().setRunMode(Mode);
+      VM::VM VM(Conf);
+      ASSERT_TRUE(VM.registerModule("A"sv, CalleeWasm));
+      ASSERT_TRUE(VM.loadWasm(CallerWasm));
+      ASSERT_TRUE(VM.validate());
+      ASSERT_TRUE(VM.instantiate());
 
-    auto Call = [&](std::string_view Name, uint32_t Arg) {
-      return VM.execute(Name, {ValVariant(Arg)}, {ValType(TypeCode::I32)});
-    };
-    for (const auto &[Setter, Arg] : {std::pair{"set_local"sv, UINT32_C(5)},
-                                      std::pair{"set_import"sv, UINT32_C(6)}}) {
-      ASSERT_TRUE(VM.execute(Setter)) << Setter;
+      auto Call = [&](std::string_view Name, uint32_t Arg) {
+        return VM.execute(Name, {ValVariant(Arg)}, {ValType(TypeCode::I32)});
+      };
+      for (const auto &[Setter, Arg] :
+           {std::pair{"set_local"sv, UINT32_C(5)},
+            std::pair{"set_import"sv, UINT32_C(6)}}) {
+        ASSERT_TRUE(VM.execute(Setter)) << Setter;
+        for (const auto Name : {"call"sv, "tail"sv}) {
+          auto Res = Call(Name, Arg);
+          ASSERT_TRUE(Res) << Setter << " " << Name;
+          ASSERT_EQ(Res->size(), 1U);
+          EXPECT_EQ((*Res)[0].first.get<uint32_t>(), Arg)
+              << Setter << " " << Name;
+        }
+      }
+
+      auto Wrong = VM.execute("get_wrong"sv);
+      ASSERT_TRUE(Wrong);
+      ASSERT_EQ(Wrong->size(), 1U);
+      auto *Global = VM.getActiveModule()->findGlobalExports("g"sv);
+      ASSERT_NE(Global, nullptr);
+      Global->setValue((*Wrong)[0].first);
       for (const auto Name : {"call"sv, "tail"sv}) {
-        auto Res = Call(Name, Arg);
-        ASSERT_TRUE(Res) << Setter << " " << Name;
-        ASSERT_EQ(Res->size(), 1U);
-        EXPECT_EQ((*Res)[0].first.get<uint32_t>(), Arg)
-            << Setter << " " << Name;
+        auto Res = Call(Name, 8);
+        ASSERT_FALSE(Res) << Name;
+        EXPECT_EQ(Res.error(), ErrCode::Value::IndirectCallTypeMismatch)
+            << Name;
       }
     }
-
-    auto Wrong = VM.execute("get_wrong"sv);
-    ASSERT_TRUE(Wrong);
-    ASSERT_EQ(Wrong->size(), 1U);
-    auto *Global = VM.getActiveModule()->findGlobalExports("g"sv);
-    ASSERT_NE(Global, nullptr);
-    Global->setValue((*Wrong)[0].first);
-    for (const auto Name : {"call"sv, "tail"sv}) {
-      auto Res = Call(Name, 8);
-      ASSERT_FALSE(Res) << Name;
-      EXPECT_EQ(Res.error(), ErrCode::Value::IndirectCallTypeMismatch) << Name;
-    }
-  }
+  });
 }
 
 TEST(ExecutorRegressionTest, ReferenceInstruction) {
@@ -3086,6 +3092,14 @@ TEST(ExecutorRegressionTest, SegmentDropDuringAllocation) {
   const auto Mod = loadSegmentModule();
   ASSERT_NE(Mod, nullptr);
   SegmentTest::testSegmentDropDuringAllocation(*Mod);
+}
+
+TEST(ExecutorRegressionTest, ContainerStoresEscape) {
+  const Configure Conf;
+  auto Mod = Loader::Loader(Conf).parseModule(EscapeTest::kWasm);
+  ASSERT_TRUE(Mod);
+  ASSERT_TRUE(Validator::Validator(Conf).validate(**Mod));
+  EscapeTest::testContainerStoresEscape(**Mod, false);
 }
 
 TEST(ExecutorRegressionTest, OverlappingCopies) {

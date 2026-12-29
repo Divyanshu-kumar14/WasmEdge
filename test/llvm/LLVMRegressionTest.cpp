@@ -33,6 +33,7 @@
 #include "../common/irdump.h"
 #include "../common/logcapture.h"
 #include "../common/subprocess.h"
+#include "../executor/escapehelpers.h"
 
 #include <gtest/gtest.h>
 
@@ -462,7 +463,7 @@ TEST(LLVMRegressionTest, CrossModuleCalls) {
       }
     }
     // Lazy JIT resolves calls through its own per-function symbol cache.
-    {
+    Subprocess::runWithPendingModules([&] {
       Configure Conf;
       Conf.getRuntimeConfigure().setRunMode(RunMode::LazyJIT);
       VM::VM VM(Conf);
@@ -477,7 +478,7 @@ TEST(LLVMRegressionTest, CrossModuleCalls) {
         EXPECT_EQ((*R)[0].first.get<uint32_t>(), 1871u)
             << Name << " did not keep the two modules' contexts apart";
       }
-    }
+    });
   }
 
   // Cross-module return_call_ref and return_call_indirect must run the callee
@@ -725,7 +726,7 @@ TEST(LLVMRegressionTest, CrossModuleCalls) {
       EXPECT_EQ((*R)[0].first.get<uint32_t>(), 42u);
     }
     // The lazy JIT resolves the imported callee through its own symbol cache.
-    {
+    Subprocess::runWithPendingModules([&] {
       Configure Conf;
       Conf.getRuntimeConfigure().setRunMode(RunMode::LazyJIT);
       VM::VM VM(Conf);
@@ -737,7 +738,7 @@ TEST(LLVMRegressionTest, CrossModuleCalls) {
       ASSERT_TRUE(R);
       ASSERT_EQ(R->size(), 1u);
       EXPECT_EQ((*R)[0].first.get<uint32_t>(), 42u);
-    }
+    });
   }
 
   // Two instances of one compiled module, called through call_ref, must each
@@ -2415,6 +2416,43 @@ TEST(LLVMRegressionTest, ReferenceInstruction) {
             WrapFn);
 
   VM.cleanup();
+}
+
+TEST(LLVMRegressionTest, ContainerStoresEscape) {
+  // Test the escape check of the reference stores in compiled code.
+  //
+  //   1.  JIT.
+  //   2.  AOT.
+
+  // JIT.
+  {
+    const auto Mod = compileToJIT(Configure(), EscapeTest::kWasm);
+    ASSERT_NE(Mod, nullptr);
+    EscapeTest::testContainerStoresEscape(*Mod, true);
+  }
+
+  // AOT.
+  {
+    const ScopedTempFile Artifact("AOTEscapeTest", WASMEDGE_LIB_EXTENSION);
+    Configure Conf;
+    Conf.getCompilerConfigure().setOutputFormat(
+        CompilerConfigure::OutputFormat::Native);
+    Conf.getRuntimeConfigure().setRunMode(RunMode::AOT);
+    Loader::Loader Loader(Conf, &Executor::Executor::Intrinsics);
+    Validator::Validator Validator(Conf);
+    auto Source = Loader.parseModule(EscapeTest::kWasm);
+    ASSERT_TRUE(Source);
+    ASSERT_TRUE(Validator.validate(**Source));
+    auto Data = LLVM::Compiler(Conf).compile(**Source,
+                                             LLVM::Compiler::Consumer::CodeGen);
+    ASSERT_TRUE(Data);
+    ASSERT_TRUE(LLVM::CodeGen(Conf).codegen(EscapeTest::kWasm, std::move(*Data),
+                                            Artifact.get()));
+    auto Mod = Loader.parseModule(Artifact.get());
+    ASSERT_TRUE(Mod);
+    ASSERT_TRUE(Validator.validate(**Mod));
+    EscapeTest::testContainerStoresEscape(**Mod, true);
+  }
 }
 
 TEST(LLVMRegressionTest, MemoryInstruction) {
