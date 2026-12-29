@@ -665,11 +665,12 @@ WasmEdge_VMGetFunctionList(const WasmEdge_VMContext *Cxt,
 /// If the VM registered no module under the name, this function does nothing.
 ///
 /// Then the VM deletes the module if it instantiated the module itself. The
-/// module stays in memory while another module depends on it, or while a call
-/// by name, such as `WasmEdge_VMExecuteRegistered`, runs it. If such a call
-/// still runs at the time of this function, the module also stays in memory
-/// after the end of the call, and the finalizers that wait for its end do not
-/// run. A later version will collect such modules.
+/// module stays in memory while another module depends on it. This function
+/// waits for the running calls of this VM. But another VM with the same store
+/// can still run a call by name, such as `WasmEdge_VMExecuteRegistered`, on
+/// the module. Then the module stays in memory after the call, because the end
+/// of a call deletes nothing, and the finalizers that wait for the end of the
+/// module do not run then. A later version will collect such modules.
 ///
 /// A module instance that the caller registered with
 /// `WasmEdge_VMRegisterModuleFromImport` still belongs to the caller. The WASI

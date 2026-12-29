@@ -36,10 +36,11 @@ extern "C" {
 /// to destroy it.
 ///
 /// The created module instance is mutable: host instances can be added through
-/// the `WasmEdge_ModuleInstanceAdd*` APIs until it is first used during
-/// execution (e.g. one of its host functions is invoked). After that it becomes
-/// finalized (immutable), and subsequent `WasmEdge_ModuleInstanceAdd*` calls
-/// fail with `WrongVMWorkflow`.
+/// the `WasmEdge_ModuleInstanceAdd*` APIs until its first registration in a
+/// store or a VM, or its first use in an execution (e.g. one of its host
+/// functions is invoked). After that it becomes finalized (immutable), and
+/// subsequent `WasmEdge_ModuleInstanceAdd*` calls fail with
+/// `WrongVMWorkflow`. A failed registration does not finalize it.
 ///
 /// The creation also fails if the runtime cannot start its reference heap. A
 /// later call tries again.
@@ -62,10 +63,11 @@ WasmEdge_ModuleInstanceCreate(const WasmEdge_String ModuleName)
 /// `WasmEdge_ModuleInstanceDelete` to destroy it.
 ///
 /// The created module instance is mutable: host instances can be added through
-/// the `WasmEdge_ModuleInstanceAdd*` APIs until it is first used during
-/// execution (e.g. one of its host functions is invoked). After that it becomes
-/// finalized (immutable), and subsequent `WasmEdge_ModuleInstanceAdd*` calls
-/// fail with `WrongVMWorkflow`.
+/// the `WasmEdge_ModuleInstanceAdd*` APIs until its first registration in a
+/// store or a VM, or its first use in an execution (e.g. one of its host
+/// functions is invoked). After that it becomes finalized (immutable), and
+/// subsequent `WasmEdge_ModuleInstanceAdd*` calls fail with
+/// `WrongVMWorkflow`. A failed registration does not finalize it.
 ///
 /// The creation also fails if the runtime cannot start its reference heap. A
 /// later call tries again.
@@ -463,8 +465,8 @@ WasmEdge_ModuleInstanceListGlobal(const WasmEdge_ModuleInstanceContext *Cxt,
 /// destroying it.
 ///
 /// This function will fail with `WrongVMWorkflow` if the module instance has
-/// already been finalized, i.e. it has been used during execution and become
-/// immutable.
+/// already been finalized and become immutable. Its first registration in a
+/// store or a VM finalizes it, and so does its first use in an execution.
 ///
 /// If `FuncCxt` is NULL, for example because the function instance could not
 /// be created, this function returns `WrongVMWorkflow`. If a module instance
@@ -493,8 +495,8 @@ WASMEDGE_CAPI_EXPORT extern WasmEdge_Result WasmEdge_ModuleInstanceAddFunction(
 /// destroying it.
 ///
 /// This function will fail with `WrongVMWorkflow` if the module instance has
-/// already been finalized, i.e. it has been used during execution and become
-/// immutable.
+/// already been finalized and become immutable. Its first registration in a
+/// store or a VM finalizes it, and so does its first use in an execution.
 ///
 /// This function is thread-safe.
 ///
@@ -519,8 +521,8 @@ WASMEDGE_CAPI_EXPORT extern WasmEdge_Result WasmEdge_ModuleInstanceAddTable(
 /// destroying it.
 ///
 /// This function will fail with `WrongVMWorkflow` if the module instance has
-/// already been finalized, i.e. it has been used during execution and become
-/// immutable.
+/// already been finalized and become immutable. Its first registration in a
+/// store or a VM finalizes it, and so does its first use in an execution.
 ///
 /// This function is thread-safe.
 ///
@@ -542,8 +544,8 @@ WASMEDGE_CAPI_EXPORT extern WasmEdge_Result WasmEdge_ModuleInstanceAddMemory(
 /// destroying it.
 ///
 /// This function will fail with `WrongVMWorkflow` if the module instance has
-/// already been finalized, i.e. it has been used during execution and become
-/// immutable.
+/// already been finalized and become immutable. Its first registration in a
+/// store or a VM finalizes it, and so does its first use in an execution.
 ///
 /// This function is thread-safe.
 ///
