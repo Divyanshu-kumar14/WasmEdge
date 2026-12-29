@@ -477,12 +477,15 @@ WasmEdge_ModuleInstanceListGlobal(const WasmEdge_ModuleInstanceContext *Cxt,
 /// used.
 ///
 /// The function has two more refusals. In both, the caller still owns the
-/// function instance context. If the owner of the module instance already
-/// deleted it, this function returns `ModuleReleased` and records nothing. If
-/// the type of the function does not match its type in the module instance,
-/// this function returns `TypeMismatch`, and the module instance records the
-/// failure. This happens if a type index in the type of the function names
-/// another type in the module instance.
+/// function instance context. The first refusal is for a misuse: the caller
+/// must not use the module instance context after
+/// `WasmEdge_ModuleInstanceDelete`. The runtime detects this only while the
+/// instance still exists. Then, for an instance that is not finalized, this
+/// function returns `ModuleReleased` and records nothing. If the type of the
+/// function does not match its type in the module instance, this function
+/// returns `TypeMismatch`, and the module instance records the failure. This
+/// happens if a type index in the type of the function names another type in
+/// the module instance.
 ///
 /// This function is thread-safe.
 ///
@@ -576,12 +579,18 @@ WASMEDGE_CAPI_EXPORT extern WasmEdge_Result WasmEdge_ModuleInstanceAddGlobal(
 /// __NOT__ be used.
 /// If the module instance has been registered in one or more store contexts,
 /// it will be automatically unregistered.
-/// The instance can live on after this call, because the runtime can still
-/// reference it. This is the case if a reference to one of its functions or
-/// tags left it, for example to the host or to a table of another module
-/// instance. In this version, such an instance stays in memory until the
-/// process exits, and its finalizer does not run. A later version frees it when
-/// it collects modules, and the finalizer runs only then.
+/// The instance can live on after this call. An importer of the instance, or an
+/// execution of one of its functions that `WasmEdge_ExecutorAsyncInvoke`
+/// started, keeps it until the importer or the execution ends. The finalizer
+/// runs only then.
+///
+/// The runtime can also still reference the instance if a reference to one of
+/// its functions or tags left it, for example to the host or to a table of
+/// another module instance. In this version, such an instance stays in memory
+/// until the process exits, and its finalizer does not run. The same applies to
+/// each instance that it imports from, also if no reference left that instance.
+/// A later version frees these instances when it collects modules, and their
+/// finalizers run only then.
 ///
 /// In this version, if you delete the instance during a call by name of a VM
 /// that runs it, the instance can stay in memory. Its finalizer then does not
@@ -924,8 +933,8 @@ WasmEdge_TableInstanceGetTableType(const WasmEdge_TableInstanceContext *Cxt)
 /// This function retains nothing. For a struct, an array, or an exception, it
 /// gives a null reference of the nullable form of the reference type of the
 /// table. Use `WasmEdge_TableInstanceGetDataRetained` to get the value. Another
-/// reference is borrowed: a function reference is valid only while the caller
-/// owns its module instance.
+/// reference is borrowed: a function reference is valid only while the owner of
+/// its module instance has not released it.
 ///
 /// \param Cxt the WasmEdge_TableInstanceContext.
 /// \param [out] Data the result reference value.
@@ -1211,8 +1220,8 @@ WasmEdge_GlobalInstanceGetGlobalType(const WasmEdge_GlobalInstanceContext *Cxt)
 /// This function retains nothing. For a struct, an array, or an exception, it
 /// gives a null reference of the nullable form of the value type of the global.
 /// Use `WasmEdge_GlobalInstanceGetValueRetained` to get the value. Another
-/// reference is borrowed: a function reference is valid only while the caller
-/// owns its module instance.
+/// reference is borrowed: a function reference is valid only while the owner of
+/// its module instance has not released it.
 ///
 /// \param Cxt the WasmEdge_GlobalInstanceContext.
 ///

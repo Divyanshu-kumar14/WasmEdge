@@ -1737,8 +1737,8 @@ TEST(APIUnitTest, BorrowedValueHasNoRoot) {
     WasmEdge_TableTypeDelete(TableType);
     WasmEdge_LimitDelete(Limit);
 
-    WasmEdge_Value Out[5];
-    std::fill_n(Out, 5, WasmEdge_ValueGenI32(0));
+    WasmEdge_Value Out[6];
+    std::fill_n(Out, 6, WasmEdge_ValueGenI32(0));
     EXPECT_TRUE(WasmEdge_ResultOK(WasmEdge_VMExecute(
         Env.VM, WasmEdge_StringWrap("pass", 4), &Box, 1, &Out[0], 1)));
     EXPECT_TRUE(WasmEdge_ResultOK(
@@ -1751,6 +1751,8 @@ TEST(APIUnitTest, BorrowedValueHasNoRoot) {
         WasmEdge_ResultOK(WasmEdge_AsyncGetRetained(Env.Ex, Call, &Out[3], 1)));
     WasmEdge_AsyncDelete(Call);
     Out[4] = WasmEdge_GlobalInstanceGetValue(Global);
+    EXPECT_TRUE(
+        WasmEdge_ResultOK(WasmEdge_TableInstanceGetData(Table, &Out[5], 0)));
     for (const WasmEdge_Value Ref : Out) {
       EXPECT_EQ(WasmEdge_ValueGetExternRef(Ref), &HostValue);
       EXPECT_FALSE(WasmEdge_ExecutorReleaseRef(Env.Ex, Ref));

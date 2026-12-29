@@ -348,8 +348,14 @@ WasmEdge_ExecutorAsyncInvoke(WasmEdge_ExecutorContext *Cxt,
 /// - Borrowed: nothing keeps the reference for the host. The parameters of a
 ///   host function are valid until it returns. The getters without the suffix
 ///   give a null reference instead of a struct, an array, or an exception. They
-///   give a borrowed function reference. It is valid only while the caller owns
-///   the module instance of the function.
+///   give a borrowed function reference. It is valid only while the owner of
+///   the module instance of the function has not released it.
+///
+/// In this version, an exception reference is valid only while the module
+/// instance that first caught the exception with `catch_ref` or
+/// `catch_all_ref` exists. This limit applies to each of the three ways. If
+/// that module instance is not the one of the tag, a retention does not keep
+/// it.
 ///
 /// The runtime retains a struct, an array, an exception, or a function whatever
 /// its value type is, so also one that the WASM code converted to an externref.
@@ -460,15 +466,15 @@ WasmEdge_StoreCreate(void) WASMEDGE_CAPI_NOEXCEPT;
 /// After registering a WASM module, developers can call this function to find
 /// and get the registered module instance context by the module name.
 ///
+/// The result is borrowed. It is valid only while the owner of the module
+/// instance has not released it. The name is no authority: a registration can
+/// end and another module instance can then take the same name. So do not take
+/// the name as proof of which module instance this is.
+///
 /// This function is thread-safe.
 ///
 /// \param Cxt the WasmEdge_StoreContext.
 /// \param Name the module name WasmEdge_String.
-///
-/// The result is borrowed. It is valid only while the owner of the module
-/// instance does not delete it. The name is no authority: a registration can
-/// end and another module instance can then take the same name. So do not take
-/// the name as proof of which module instance this is.
 ///
 /// \returns pointer to the module instance context. NULL if not found.
 WASMEDGE_CAPI_EXPORT extern const WasmEdge_ModuleInstanceContext *
@@ -640,7 +646,8 @@ WASMEDGE_CAPI_EXPORT uint32_t WasmEdge_AsyncGetReturnsLength(
 ///
 /// The WasmEdge_Async owns the references in the return values. They are valid
 /// until its deletion, and the caller does not release them. To keep one
-/// longer, use `WasmEdge_AsyncGetRetained`.
+/// longer, use `WasmEdge_AsyncGetRetained`. An exception reference has the
+/// limit that `WasmEdge_ExecutorReleaseRef` describes.
 ///
 /// \param Cxt the WasmEdge_Async.
 /// \param [out] Returns the WasmEdge_Value buffer to fill the return values.
@@ -659,8 +666,9 @@ WasmEdge_AsyncGet(const WasmEdge_Async *Cxt, WasmEdge_Value *Returns,
 /// retains each struct, array, exception, and function that this function
 /// writes to `Returns`, until the caller releases it. See
 /// `WasmEdge_ExecutorReleaseRef`. So the values stay valid after the deletion
-/// of the WasmEdge_Async. Each call adds one retention for each of them, and a
-/// discarded value gets none.
+/// of the WasmEdge_Async. An exception reference has the limit that
+/// `WasmEdge_ExecutorReleaseRef` describes. Each call adds one retention for
+/// each of them, and a discarded value gets none.
 ///
 /// `Producer` can be another executor than the one of the execution. For the
 /// executor of a VM, use `WasmEdge_VMGetExecutorContext`.

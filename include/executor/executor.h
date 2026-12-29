@@ -276,7 +276,9 @@ public:
   // host root, which it owns until a release. Each retention makes one root. A
   // null reference, an i31, and the box of a host pointer get no root. The
   // callers of the functions below hold no leaf lock and no lock of the
-  // collector.
+  // collector. In this version, an exception reference is valid only while the
+  // module instance that first caught the exception exists. If that instance is
+  // not the one of the tag, a retention does not keep it.
 
   /// End one root of this executor on the object of `Ref`. Returns false and
   /// does nothing if there is none, so a second release or a value that this
