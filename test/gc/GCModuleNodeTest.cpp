@@ -17,6 +17,10 @@
 #include "gc/modulegraph.h"
 #include "gc/nodetable.h"
 
+// GCHostRootsTest.cpp has the operators of the binary.
+#define WASMEDGE_TEST_ALLOC_FAIL_NO_OPERATORS
+#include "../common/allocfail.h"
+
 #include <gtest/gtest.h>
 
 #include <atomic>
@@ -984,8 +988,10 @@ TEST(GCModuleNodeTest, AdmissionRacesOwnerRelease) {
       });
 }
 
-// Creates two nodes on two threads in a graph that has no chunk yet.
-template <typename GraphT> void raceGrowth(uint32_t Rounds) {
+// Creates two nodes on two threads in a graph that has no chunk yet, then
+// runs `Check` on the graph.
+template <typename GraphT, typename FnT>
+void raceGrowth(uint32_t Rounds, FnT &&Check) {
   std::optional<GraphT> G;
   typename GraphT::Node *A = nullptr;
   typename GraphT::Node *B = nullptr;
@@ -997,21 +1003,41 @@ template <typename GraphT> void raceGrowth(uint32_t Rounds) {
         EXPECT_EQ(A->Index + B->Index, 3U);
         EXPECT_NE(A->Index, B->Index);
         EXPECT_EQ(G->getNodeCount(), 2U);
+        Check(*G);
       });
+}
+
+// Expects that a graph with two nodes has one chunk of 4096 entries.
+template <typename GraphT> void expectOneChunk(GraphT &G) {
+#if WASMEDGE_TEST_HAS_ALLOC_FAIL
+  // Entry 0 names no node, so the first chunk has room for 4095 nodes.
+  for (uint32_t I = 3; I < 4096; ++I) {
+    ASSERT_NE(makeNode(G), nullptr);
+  }
+  // The next node needs a growth, and its allocation fails.
+  AllocFail::Allowed = 0;
+  const auto Res = G.createNode(nullptr);
+  AllocFail::Allowed = -1;
+  ASSERT_FALSE(Res);
+  EXPECT_EQ(Res.error(), ErrCode::Value::AllocationFailed);
+#else
+  static_cast<void>(G);
+#endif
 }
 
 TEST(GCModuleNodeTest, CreationsRaceGrowth) {
   // Test two creations while the table needs a growth. Each one gets a node of
   // its own, also if both threads made a chunk. Best-effort race.
   //
-  //   1.  The table has room for one chunk, so it drops the other one.
-  //   2.  The table takes both chunks.
+  //   1.  A table with room for one chunk drops the other one.
+  //   2.  A table with room for two chunks also adds only one.
 
-  // 1. The table has room for one chunk, so it drops the other one.
-  raceGrowth<Graph>(5000);
+  // 1. A table with room for one chunk drops the other one.
+  raceGrowth<Graph>(5000, [](Graph &) {});
 
-  // 2. The table takes both chunks.
-  raceGrowth<GC::ModuleGraph<2, GC::NodeId<13, 2>>>(500);
+  // 2. A table with room for two chunks also adds only one.
+  using TwoChunks = GC::ModuleGraph<2, GC::NodeId<13, 2>>;
+  raceGrowth<TwoChunks>(500, expectOneChunk<TwoChunks>);
 }
 
 TEST(GCModuleNodeTest, LastImportersRace) {

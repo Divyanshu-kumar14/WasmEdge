@@ -105,10 +105,17 @@ public:
       }
     }
     // The lock ends before the growth, which frees its unused memory.
-    EXPECTED_TRY(auto Growth, Table.makeGrowth());
+    auto Growth = Table.makeGrowth();
     const ReleaseLock Lock(*this);
     assuming(ownsReleaseLock());
-    Table.growLocked(Growth);
+    // Another thread can have grown the table meanwhile.
+    if (Node *N = takeNodeLocked(Mod)) {
+      return N;
+    }
+    if (!Growth) {
+      return Unexpect(Growth.error());
+    }
+    Table.growLocked(*Growth);
     if (Node *N = takeNodeLocked(Mod)) {
       return N;
     }
