@@ -19,15 +19,25 @@ void markEscapedObject(uint64_t Off,
                        const Instance::ModuleInstance *Target) noexcept {
   auto *Heap = RefHeap::getGlobal();
   assuming(Heap != nullptr);
-  const auto *Header = Heap->getHeader(Off);
+  auto *Header = Heap->getHeader(Off);
   if (Header == nullptr) {
     return;
   }
 
   uint32_t Index = 0;
-  switch (Header->Kind) {
+  // The offset gives the kind, because a free of a stale slot can write the
+  // kind in the header at the same time.
+  switch (RefHeap::getObjectKind(Off).value_or(HeapKind::Free)) {
   case HeapKind::Function: {
     Index = Header->GrayNext.load(std::memory_order_seq_cst);
+    if (Index == 0) {
+      // An adoption stores the index and then loads the state word. So it sees
+      // the flag, or the second load here sees the index.
+      Header->State.fetch_or(RefHeap::kHandedOutFlag,
+                             std::memory_order_seq_cst);
+      Index = Header->GrayNext.load(std::memory_order_seq_cst);
+      break;
+    }
     const auto *Own = Target != nullptr ? Target->getNode() : nullptr;
     if (Own != nullptr && Own->Index == Index) {
       return;

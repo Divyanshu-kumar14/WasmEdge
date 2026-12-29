@@ -326,6 +326,13 @@ public:
   /// failure the passed-in `unique_ptr` is not moved from, so the caller
   /// retains ownership of the instance. A finalized module also leaves the
   /// type, the module, and the node index of the instance as they are.
+  ///
+  /// `addHostFunc` also fails with `ErrCode::Value::ModuleReleased`, and
+  /// changes nothing, if the owner terminated the module. The caller owns the
+  /// module during the call, so no other thread terminates it meanwhile.
+  ///
+  /// The second `addHostFunc` adopts a function that no module owns. If a
+  /// reference to it already passed `markEscaped`, this module escapes.
   Expect<void> addHostFunc(std::string_view Name,
                            std::unique_ptr<HostFunctionBase> &&Func) {
     std::unique_lock Lock(Mutex);
@@ -345,7 +352,10 @@ public:
     return unsafeAddHostFunc(
         Name, Func->getHostFunc().getDefinedType(),
         [&](uint32_t TypeIdx) -> Expect<UniqueHeapPtr<FunctionInstance>> {
-          linkFunction(*Func, TypeIdx);
+          assuming(!Func->getHostCanonicalTypeId() ||
+                   *Func->getHostCanonicalTypeId() == CanonTypeIds[TypeIdx]);
+          Func->linkDefinedType(this, TypeIdx);
+          setNodeIndex(*Func);
           return std::move(Func);
         });
   }
@@ -570,6 +580,12 @@ protected:
   /// to point at the new TypeIdx. Use this when a host function is bridged
   /// into a different module than the one that originally created it (e.g.,
   /// the inline-instance machinery in component instantiation).
+  ///
+  /// The node index of the function stays 0, because this module does not own
+  /// it. A component owns both, and at its end it deletes its canonical
+  /// functions before its modules. This module ends before the function only if
+  /// its own creation fails. The instantiation of the component then fails too,
+  /// and nothing uses the module pointer of the function again.
   Expect<void> importHostFunction(FunctionInstance *Func) {
     std::unique_lock Lock(Mutex);
     assuming(Func->isHostFunction());
@@ -581,7 +597,7 @@ protected:
         unlikely(!Res)) {
       return unsafeRecordHostAddError(Res.error());
     }
-    linkFunction(*Func, static_cast<uint32_t>(Types.size()) - 1);
+    Func->linkDefinedType(this, static_cast<uint32_t>(Types.size()) - 1);
     unsafeImportInstance(FuncInsts, Func);
     return {};
   }
@@ -896,6 +912,10 @@ protected:
     if (unlikely(InstantiateFinalized.load(std::memory_order_acquire))) {
       return Unexpect(ErrCode::Value::WrongVMWorkflow);
     }
+    if (const auto *Node = NodeOwner.getNode();
+        unlikely(Node != nullptr && !Node->Word.load().Owner)) {
+      return Unexpect(ErrCode::Value::ModuleReleased);
+    }
     if (auto Res = unsafeImportDefinedType(Type); unlikely(!Res)) {
       return unsafeRecordHostAddError(Res.error());
     }
@@ -1043,19 +1063,23 @@ protected:
     return Registry.addEdge(*Node, *Other);
   }
 
-  /// Make `Func` a function of this instance with the type index `TypeIdx`.
-  void linkFunction(FunctionInstance &Func, uint32_t TypeIdx) noexcept {
-    Func.linkDefinedType(this, TypeIdx);
-    setNodeIndex(Func);
-  }
-
-  /// Write the index of the node, or 0 for no node, in the slot of `Func`.
+  /// Write the index of the node in the slot of `Func`, which this instance
+  /// owns from now on. Without a node, the index stays 0. This instance escapes
+  /// if a reference to `Func` passed the escape check before.
   void setNodeIndex(const FunctionInstance &Func) noexcept {
     const auto *Node = NodeOwner.getNode();
+    if (Node == nullptr) {
+      return;
+    }
     auto *Header = RefHeap::getGlobal()->getHeader(Func.getHeapOffset());
     assuming(Header != nullptr);
-    Header->GrayNext.store(Node != nullptr ? Node->Index : 0,
-                           std::memory_order_seq_cst);
+    // The escape check sets the flag and then loads the index again. So it sees
+    // the index, or the load here sees the flag.
+    Header->GrayNext.store(Node->Index, std::memory_order_seq_cst);
+    if ((Header->State.load(std::memory_order_seq_cst) &
+         RefHeap::kHandedOutFlag) != 0) {
+      NodeOwner.getRegistry()->markEscaped(Node->Index);
+    }
   }
 
   /// End the module of `Node`, the node of this instance, and delete each

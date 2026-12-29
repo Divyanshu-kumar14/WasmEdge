@@ -39,8 +39,12 @@ markEscapedObject(uint64_t Off,
 /// the host. Does nothing if `Target` is the named module, or if `Ref` names no
 /// module or a released slot.
 ///
-/// The caller keeps the named module alive. The check takes no lock, allocates
-/// nothing, and reaches no safepoint.
+/// A function that no module owns gets the flag `RefHeap::kHandedOutFlag` in
+/// its slot, with any `Target`. The module that adopts it later then gets the
+/// escaped flag.
+///
+/// The caller keeps the named module, or the function that no module owns,
+/// alive. The check takes no lock, allocates nothing, and reaches no safepoint.
 inline void markEscaped(RefVariant Ref,
                         const Instance::ModuleInstance *Target) noexcept {
   // Null, i31, and data offsets name no module, and need no header read.

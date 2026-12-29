@@ -88,7 +88,8 @@ struct alignas(16) HeapHeader {
   /// Slot offset of the next object of the all-object list of the collector.
   uint32_t AllNext;
   /// In a struct or array slot, the link of the gray list of the collector. In
-  /// a function slot, the node index of its module, or 0 for no module.
+  /// a function slot, the node index of the module that owns the function, or 0
+  /// if no module owns it.
   std::atomic<uint32_t> GrayNext{0};
   /// Generation of the live object, or 0 while the slot is not live.
   std::atomic<uint32_t> Generation{0};
@@ -181,6 +182,10 @@ public:
   /// Bit of the state word of an object slot between its reservation and its
   /// commit.
   static constexpr uint16_t kReservedFlag = 0x0004;
+  /// Bit of the state word of a function slot whose reference passed the escape
+  /// check while no module owned the function. It stays set until the slot is
+  /// free. The adoption of the function reads it.
+  static constexpr uint16_t kHandedOutFlag = 0x0008;
 
   /// Address mode that `getGlobal` tries first.
   static HeapMode getDefaultMode() noexcept;

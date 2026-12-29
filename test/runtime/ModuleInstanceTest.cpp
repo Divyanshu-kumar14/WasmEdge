@@ -391,7 +391,7 @@ TEST(ModuleInstanceTest, FunctionSlotNamesNode) {
   //   1.  A defined function.
   //   2.  A host function that the module makes.
   //   3.  A standalone host function has no index until a module takes it.
-  //   4.  A standalone host function that a module imports.
+  //   4.  A standalone host function that a module imports has no index.
   using Runtime::Instance::FunctionInstance;
   HeapModule Mod("m");
   ASSERT_NE(Mod.getNode(), nullptr);
@@ -413,7 +413,7 @@ TEST(ModuleInstanceTest, FunctionSlotNamesNode) {
   EXPECT_EQ(getNodeIndex(**Taken), 0U);
   ASSERT_TRUE(Mod.addHostFunc("taken", std::move(*Taken)));
 
-  // 4. A standalone host function that a module imports.
+  // 4. A standalone host function that a module imports has no index.
   auto Imported = FunctionInstance::create(std::make_unique<NopHost>());
   ASSERT_TRUE(Imported);
   EXPECT_EQ(getNodeIndex(**Imported), 0U);
@@ -422,7 +422,7 @@ TEST(ModuleInstanceTest, FunctionSlotNamesNode) {
   ASSERT_EQ(Mod.getFunctionInstances().size(), 4U);
   for (const auto *Func : Mod.getFunctionInstances()) {
     EXPECT_EQ(Func->getModule(), &Mod);
-    EXPECT_EQ(getNodeIndex(*Func), Index);
+    EXPECT_EQ(getNodeIndex(*Func), Func == Imported->get() ? 0U : Index);
   }
 }
 
