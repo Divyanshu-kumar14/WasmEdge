@@ -16,6 +16,7 @@ wasmedge_add_library(wasmedgeSystem
   typetable.cpp
   ${PROJECT_SOURCE_DIR}/lib/gc/gcallocator.cpp
   ${PROJECT_SOURCE_DIR}/lib/gc/controller.cpp
+  ${PROJECT_SOURCE_DIR}/lib/gc/gcescape.cpp
   ${PROJECT_SOURCE_DIR}/lib/gc/gctable.cpp
   ${PROJECT_SOURCE_DIR}/lib/gc/moduleregistry.cpp
 )

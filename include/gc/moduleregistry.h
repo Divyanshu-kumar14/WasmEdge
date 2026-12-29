@@ -60,6 +60,9 @@ public:
   WASMEDGE_EXPORT void endModule(ModuleNode &N, ModuleNode *&Ended) noexcept;
   WASMEDGE_EXPORT void endDelete(ModuleNode &N) noexcept;
   WASMEDGE_EXPORT ModuleNode *find(ModuleId Id) const noexcept;
+  /// Sets the escaped flag of the node at `Index`, which is not 0. The caller
+  /// keeps the module of the node alive. Takes no lock.
+  WASMEDGE_EXPORT void markEscaped(uint32_t Index) noexcept;
   WASMEDGE_EXPORT uint64_t getNodeCount() const noexcept;
   WASMEDGE_EXPORT uint64_t getPendingCount() const noexcept;
 

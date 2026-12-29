@@ -64,6 +64,11 @@ ModuleNode *ModuleRegistry::find(ModuleId Id) const noexcept {
   return Graph.find(Id);
 }
 
+void ModuleRegistry::markEscaped(uint32_t Index) noexcept {
+  assuming(Index != 0);
+  Graph.get(Index)->Word.setEscaped();
+}
+
 uint64_t ModuleRegistry::getNodeCount() const noexcept {
   return Graph.getNodeCount();
 }

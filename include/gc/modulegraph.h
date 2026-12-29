@@ -305,6 +305,10 @@ public:
   /// The caller keeps the module alive while it uses the node.
   Node *find(IdT Id) const noexcept { return Table.find(Id); }
 
+  /// Returns the node at `Index`, the index of a node that was created. Needs
+  /// no lock. The caller keeps the module of the node alive while it uses it.
+  Node *get(uint32_t Index) const noexcept { return Table.get(Index); }
+
   /// Returns the count of the nodes that are not freed.
   uint64_t getNodeCount() const noexcept {
     const ReleaseLock Lock(*this);
