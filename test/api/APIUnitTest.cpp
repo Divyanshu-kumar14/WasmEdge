@@ -4495,6 +4495,30 @@ TEST(APIUnitTest, FunctionInstanceInHeap) {
   EXPECT_TRUE(WasmEdge_ResultOK(
       WasmEdge_ModuleInstanceAddFunction(ModCxt, Name, FuncCxt)));
   EXPECT_NE(Heap->getOffset(FuncCxt), 0U);
+
+  // The parameter type (ref null 0) names the type itself out of a module, and
+  // the type of the first function in the module. The caller keeps the
+  // function.
+  const auto RawType =
+      WasmEdge::ValType(WasmEdge::TypeCode::RefNull, 0U).getRawData();
+  WasmEdge_ValType RefType;
+  std::copy(RawType.begin(), RawType.end(), RefType.Data);
+  WasmEdge_FunctionTypeContext *TypedFuncType =
+      WasmEdge_FunctionTypeCreate(&RefType, 1, nullptr, 0);
+  ASSERT_NE(TypedFuncType, nullptr);
+  WasmEdge_FunctionInstanceContext *TypedCxt =
+      WasmEdge_FunctionInstanceCreate(TypedFuncType, externTerm, nullptr, 0);
+  WasmEdge_FunctionTypeDelete(TypedFuncType);
+  ASSERT_NE(TypedCxt, nullptr);
+  const WasmEdge_String TypedName = WasmEdge_StringWrap("typed", 5);
+  EXPECT_TRUE(isErrMatch(
+      WasmEdge_ErrCode_TypeMismatch,
+      WasmEdge_ModuleInstanceAddFunction(ModCxt, TypedName, TypedCxt)));
+  EXPECT_EQ(WasmEdge_ModuleInstanceListFunctionLength(ModCxt), 1U);
+  EXPECT_NE(Heap->getOffset(TypedCxt), 0U);
+  WasmEdge_FunctionInstanceDelete(TypedCxt);
+  EXPECT_EQ(Heap->getOffset(TypedCxt), 0U);
+
   WasmEdge_ModuleInstanceDelete(ModCxt);
   EXPECT_EQ(Heap->getOffset(FuncCxt), 0U);
   WasmEdge_StringDelete(Name);

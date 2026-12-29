@@ -50,6 +50,19 @@ public:
   Expect<void> body(const Runtime::CallingFrame &, uint32_t) { return {}; }
 };
 
+// A function with one parameter of the type (ref null $Idx).
+class RefHost : public Runtime::HostFunctionBase {
+public:
+  RefHost(uint32_t Idx) : Runtime::HostFunctionBase(0) {
+    DefType.getCompositeType().getFuncType().getParamTypes().push_back(
+        ValType(TypeCode::RefNull, Idx));
+  }
+  Expect<void> run(const Runtime::CallingFrame &, Span<const ValVariant>,
+                   Span<ValVariant>) override {
+    return {};
+  }
+};
+
 // A module whose tags, exceptions, and imports the test can make.
 class TestModule final : public ModuleInstance {
 public:
@@ -303,6 +316,57 @@ TEST(EscapeTest, StandaloneFunction) {
     EXPECT_NE(Host, nullptr);
     Pending->releaseHolder();
   }
+}
+
+TEST(EscapeTest, AdoptionKeepsType) {
+  // Test the adoption of a function whose type names a type index.
+  //
+  //   1.  A module in which the index names another type refuses the function,
+  //       and changes only its recorded error.
+  //   2.  A module in which the index names the type itself takes it.
+  //   3.  A module takes a function that had no type id.
+
+  // Out of a module, the index 0 names the type itself. Here it names the type
+  // of "f".
+  ModuleInstance Other("other");
+  addFunc(Other);
+  auto Func = FunctionInstance::create(std::make_unique<RefHost>(0U));
+  ASSERT_TRUE(Func);
+  auto *const Ptr = Func->get();
+  const auto TypeId = Runtime::Matcher::getFuncTypeId(*Ptr);
+  ASSERT_TRUE(TypeId.has_value());
+  markEscaped(RefVariant::makeFunc(Ptr), nullptr);
+  const auto Res = Other.addHostFunc("g", std::move(*Func));
+  ASSERT_FALSE(Res);
+  EXPECT_EQ(Res.error(), ErrCode::Value::TypeMismatch);
+  EXPECT_EQ(Other.getHostAddError(), ErrCode(ErrCode::Value::TypeMismatch));
+  ASSERT_EQ(Func->get(), Ptr);
+  EXPECT_EQ(Ptr->getModule(), nullptr);
+  EXPECT_EQ(Runtime::Matcher::getFuncTypeId(*Ptr), TypeId);
+  EXPECT_EQ(getNodeIndex(*Ptr), 0U);
+  EXPECT_TRUE(isHandedOut(*Ptr));
+  EXPECT_FALSE(isEscaped(Other));
+  EXPECT_EQ(Other.getTypeList().size(), 1U);
+  EXPECT_EQ(Other.getFunctionInstances().size(), 1U);
+  EXPECT_EQ(Other.getFuncExportNum(), 1U);
+
+  // A module in which the index names the type itself takes it.
+  ModuleInstance Same("same");
+  ASSERT_TRUE(Same.addHostFunc("g", std::move(*Func)));
+  EXPECT_EQ(Same.findFuncExports("g"), Ptr);
+  EXPECT_EQ(Runtime::Matcher::getFuncTypeId(*Ptr), TypeId);
+  EXPECT_EQ(getNodeIndex(*Ptr), Same.getNode()->Index);
+  EXPECT_TRUE(isEscaped(Same));
+
+  // A module takes a function that had no type id. Its next type has the
+  // index 1, so the refused type is gone.
+  auto Typed = FunctionInstance::create(std::make_unique<RefHost>(1U));
+  ASSERT_TRUE(Typed);
+  const auto *const TypedPtr = Typed->get();
+  EXPECT_FALSE(TypedPtr->getHostCanonicalTypeId().has_value());
+  ASSERT_TRUE(Other.addHostFunc("h", std::move(*Typed)));
+  EXPECT_EQ(Other.findFuncExports("h"), TypedPtr);
+  EXPECT_EQ(TypedPtr->getTypeIndex(), 1U);
 }
 
 TEST(EscapeTest, AdoptionRacesMark) {

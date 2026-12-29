@@ -332,7 +332,11 @@ public:
   /// module during the call, so no other thread terminates it meanwhile.
   ///
   /// The second `addHostFunc` adopts a function that no module owns. If a
-  /// reference to it already passed `markEscaped`, this module escapes.
+  /// reference to it already passed `markEscaped`, this module escapes. The
+  /// adoption never changes the canonical type of the function. It fails with
+  /// `ErrCode::Value::TypeMismatch` if a type index in the type of the function
+  /// names another type in this module. The function then stays as it is, and
+  /// the module records the error.
   Expect<void> addHostFunc(std::string_view Name,
                            std::unique_ptr<HostFunctionBase> &&Func) {
     std::unique_lock Lock(Mutex);
@@ -352,8 +356,10 @@ public:
     return unsafeAddHostFunc(
         Name, Func->getHostFunc().getDefinedType(),
         [&](uint32_t TypeIdx) -> Expect<UniqueHeapPtr<FunctionInstance>> {
-          assuming(!Func->getHostCanonicalTypeId() ||
-                   *Func->getHostCanonicalTypeId() == CanonTypeIds[TypeIdx]);
+          if (const auto TypeId = Func->getHostCanonicalTypeId();
+              unlikely(TypeId && *TypeId != CanonTypeIds[TypeIdx])) {
+            return Unexpect(ErrCode::Value::TypeMismatch);
+          }
           Func->linkDefinedType(this, TypeIdx);
           setNodeIndex(*Func);
           return std::move(Func);
