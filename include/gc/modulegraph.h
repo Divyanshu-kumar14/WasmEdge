@@ -184,6 +184,33 @@ public:
     return {};
   }
 
+  /// Adds one async pin, for a call that runs a function of the module. The
+  /// caller keeps the module alive. Returns `ModuleReleased` if the module is
+  /// not live and `ModulePinLimit` if its pin count is full. A failure changes
+  /// nothing.
+  Expect<void> addAsyncPin(Node &N) noexcept {
+    const ReleaseLock Lock(*this);
+    if (N.State.load(std::memory_order_relaxed) != NodeState::Live) {
+      return Unexpect(ErrCode::Value::ModuleReleased);
+    }
+    if (!N.Word.tryAdd(PinKind::Async)) {
+      return Unexpect(ErrCode::Value::ModulePinLimit);
+    }
+    return {};
+  }
+
+  /// Releases one async pin, which the caller holds. The caller never deletes
+  /// the module, and another thread can free the node at once. A pending module
+  /// with no pin left stays pending: it waits for a module collection, and none
+  /// runs yet.
+  void releaseAsyncPin(Node &N) noexcept {
+    if (N.Word.tryRelease(PinKind::Async)) {
+      return;
+    }
+    const ReleaseLock Lock(*this);
+    static_cast<void>(N.Word.releaseSlow(PinKind::Async));
+  }
+
   /// Releases the owner. Returns true if the caller must delete the module. If
   /// not, another thread can free the node at once.
   [[nodiscard]] bool releaseOwner(Node &N) noexcept {

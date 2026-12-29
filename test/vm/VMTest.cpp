@@ -107,6 +107,18 @@ const std::array<WasmEdge::Byte, 54> StartWasm{
     0x02, 0x01, 0x01, 0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x01, 0x08,
     0x01, 0x00, 0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x09, 0x0b};
 
+// (module
+//   (import "host" "run" (func $run))
+//   (func (export "f") (result i32) (call $run) (i32.const 7))
+//   (func (export "trap") (call $run) (unreachable)))
+const std::array<WasmEdge::Byte, 67> NamedWasm{
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x60,
+    0x00, 0x00, 0x60, 0x00, 0x01, 0x7f, 0x02, 0x0c, 0x01, 0x04, 0x68, 0x6f,
+    0x73, 0x74, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x00, 0x03, 0x03, 0x02, 0x01,
+    0x00, 0x07, 0x0c, 0x02, 0x01, 0x66, 0x00, 0x01, 0x04, 0x74, 0x72, 0x61,
+    0x70, 0x00, 0x02, 0x0a, 0x0e, 0x02, 0x06, 0x00, 0x10, 0x00, 0x41, 0x07,
+    0x0b, 0x05, 0x00, 0x10, 0x00, 0x00, 0x0b};
+
 constexpr std::chrono::seconds Limit{10};
 
 // Host function that calls a function of the test.
@@ -2945,6 +2957,177 @@ TEST(VMTest, WaitUnderVMLock) {
     Rig->TestVM.runWasmFile(StartWasm, "f");
   });
 #endif
+}
+
+// Lifetime word of the module that a store lists as `Name`.
+const auto &getWord(const Runtime::StoreManager &Store, std::string_view Name) {
+  return Store.findModule(Name)->getNode()->Word;
+}
+
+TEST(VMTest, NamedCallPinsModule) {
+  // Test a call by name while another VM with the same store unregisters the
+  // module. The call ends as usual, and the module and its providers stay. They
+  // are pending, which is a leak, so each case runs in a process that ends with
+  // no leak check.
+  //
+  //   1.  The call names the module that defines the function.
+  //   2.  The call names a module that exports an import. The defining module
+  //       is unregistered too.
+  //   3.  The host function of the call makes another call by name and
+  //       unregisters the module.
+#if !WASMEDGE_OS_WINDOWS
+  // (module
+  //   (import "m" "f" (func $f (result i32)))
+  //   (export "f" (func $f)))
+  const std::array<WasmEdge::Byte, 31> ReexportWasm{
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01,
+      0x60, 0x00, 0x01, 0x7f, 0x02, 0x07, 0x01, 0x01, 0x6d, 0x01, 0x66,
+      0x00, 0x00, 0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x00};
+  for (const int Case : {1, 2, 3}) {
+    SCOPED_TRACE(Case);
+    const auto Res = Subprocess::runChild(
+        [Case, &ReexportWasm] {
+          const Configure Conf;
+          Runtime::StoreManager Store;
+          VM::VM Caller(Conf, Store);
+          VM::VM Owner(Conf, Store);
+          const auto &Modules = Runtime::RefHeap::getGlobal()
+                                    ->getController()
+                                    ->getAllocator()
+                                    .getModules();
+          std::atomic<bool> HostFreed{false};
+          std::function<void()> OnRun;
+          auto *const Host = new Runtime::Instance::ModuleInstance(
+              "host", nullptr, [&HostFreed](void *) { HostFreed = true; });
+          EXPECT_TRUE(Host->addHostFunc(
+              "run", std::make_unique<CallTest>([&OnRun] { OnRun(); })));
+          EXPECT_TRUE(Owner.registerModule(*Host));
+          EXPECT_TRUE(Owner.registerModule("m", NamedWasm));
+          EXPECT_TRUE(Owner.registerModule("r", ReexportWasm));
+          Host->terminate();
+          const std::string_view Name = Case == 2 ? "r" : "m";
+          if (Case != 2) {
+            EXPECT_TRUE(Owner.unregisterModule("r"));
+          }
+          // Only the host module is pending.
+          EXPECT_EQ(Modules.getPendingCount(), 1U);
+          const auto &Word = getWord(Store, Name);
+          const auto Unregister = [&] {
+            EXPECT_EQ(Word.load().AsyncPins, 1U);
+            EXPECT_TRUE(Owner.unregisterModule("m"));
+            if (Case == 2) {
+              EXPECT_TRUE(Owner.unregisterModule("r"));
+            }
+            EXPECT_EQ(Store.findModule(Name), nullptr);
+            EXPECT_TRUE(Word.load().Pending);
+            EXPECT_EQ(Word.load().AsyncPins, 1U);
+          };
+          const auto Call = [&] {
+            const auto Got = Caller.execute(Name, "f");
+            ASSERT_TRUE(Got);
+            EXPECT_EQ((*Got)[0].first.get<uint32_t>(), 7U);
+          };
+
+          if (Case == 3) {
+            uint32_t Depth = 0;
+            OnRun = [&] {
+              if (++Depth == 1) {
+                const auto Inner = Caller.execute(Name, "trap");
+                EXPECT_FALSE(Inner);
+                EXPECT_EQ(Inner.error(), ErrCode::Value::Unreachable);
+                Unregister();
+                const auto Late = Caller.execute(Name, "f");
+                EXPECT_FALSE(Late);
+                EXPECT_EQ(Late.error(), ErrCode::Value::WrongInstanceAddress);
+              } else {
+                EXPECT_EQ(Word.load().AsyncPins, 2U);
+              }
+            };
+            Call();
+            EXPECT_EQ(Depth, 2U);
+          } else {
+            Event Entered;
+            Event Leave;
+            OnRun = [&] {
+              Entered.set();
+              EXPECT_TRUE(Leave.wait());
+            };
+            std::thread Thread(Call);
+            EXPECT_TRUE(Entered.wait());
+            Unregister();
+            Leave.set();
+            Thread.join();
+          }
+
+          EXPECT_FALSE(HostFreed);
+          EXPECT_TRUE(Word.load().Pending);
+          EXPECT_EQ(Word.load().AsyncPins, 0U);
+          EXPECT_EQ(Modules.getPendingCount(), Case == 2 ? 3U : 2U);
+          std::fflush(nullptr);
+          _exit(HasFailure() ? 1 : 0);
+          return 0;
+        },
+        std::chrono::seconds(60));
+    EXPECT_FALSE(Res.TimedOut);
+    EXPECT_EQ(Res.ExitCode, 0) << Res.Output;
+  }
+#else
+  GTEST_SKIP() << "the child process needs a POSIX host";
+#endif
+}
+
+TEST(VMTest, NamedCallReleasesItsPin) {
+  // Test that a call by name holds one async pin until its end, so that an
+  // unregister after it deletes the module at once.
+  //
+  //   1.  A call that succeeds.
+  //   2.  A call that traps.
+  //   3.  A call of an unknown export.
+  //   4.  An async call that succeeds.
+  VM::VM TestVM{Configure()};
+  auto &Store = TestVM.getStoreManager();
+  std::atomic<bool> HostFreed{false};
+  std::atomic<uint32_t> Runs{0};
+  auto *const Host = new Runtime::Instance::ModuleInstance(
+      "host", nullptr, [&HostFreed](void *) { HostFreed = true; });
+  ASSERT_TRUE(Host->addHostFunc("run", std::make_unique<CallTest>([&] {
+                                  ++Runs;
+                                  EXPECT_EQ(
+                                      getWord(Store, "m").load().AsyncPins, 1U);
+                                })));
+  ASSERT_TRUE(TestVM.registerModule(*Host));
+  ASSERT_TRUE(TestVM.registerModule("m", NamedWasm));
+  Host->terminate();
+  const auto &Word = getWord(Store, "m");
+
+  // 1. A call that succeeds.
+  EXPECT_TRUE(TestVM.execute("m", "f"));
+  EXPECT_EQ(Word.load().AsyncPins, 0U);
+
+  // 2. A call that traps.
+  {
+    const auto Res = TestVM.execute("m", "trap");
+    ASSERT_FALSE(Res);
+    EXPECT_EQ(Res.error(), ErrCode::Value::Unreachable);
+    EXPECT_EQ(Word.load().AsyncPins, 0U);
+  }
+
+  // 3. A call of an unknown export.
+  {
+    const auto Res = TestVM.execute("m", "none");
+    ASSERT_FALSE(Res);
+    EXPECT_EQ(Res.error(), ErrCode::Value::FuncNotFound);
+    EXPECT_EQ(Word.load().AsyncPins, 0U);
+  }
+
+  // 4. An async call that succeeds.
+  EXPECT_TRUE(TestVM.asyncExecute("m", "f").get());
+  EXPECT_EQ(Word.load().AsyncPins, 0U);
+
+  EXPECT_EQ(Runs, 3U);
+  EXPECT_FALSE(HostFreed);
+  EXPECT_TRUE(TestVM.unregisterModule("m"));
+  EXPECT_TRUE(HostFreed);
 }
 
 TEST(VMTest, StructOutlivesModule) {

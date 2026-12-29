@@ -98,9 +98,10 @@ class ComponentInstance;
 /// other instance, no store takes it, and terminate() deletes it at once.
 ///
 /// A pin defers only terminate(). A provider that ends in another way, such as
-/// a stack object, a member, or a plain delete, must outlive its importers and
-/// holders: declare a host module before the VM or StoreManager that imports
-/// it. The destructor asserts that no pin is left.
+/// a stack object, a member, or a plain delete, must outlive its importers,
+/// its holders, and the calls that run it by name: declare a host module before
+/// the VM or StoreManager that imports it. The destructor asserts that no pin
+/// is left.
 class ModuleInstance {
 public:
   /// `Finalizer` runs in the destructor, on any thread that drops the last
@@ -172,6 +173,28 @@ public:
       const GC::FinalizerScope Finalizing;
       delete this;
     }
+  }
+
+  /// Keep a heap instance alive for a call that runs one of its functions.
+  /// Fails with RuntimeInitFailed if the instance has no node, with
+  /// ModuleReleased if its owner terminated it, or with ModulePinLimit if it
+  /// has too many pins.
+  Expect<void> addAsyncPin() const noexcept {
+    auto *const Node = NodeOwner.getNode();
+    if (unlikely(Node == nullptr)) {
+      return Unexpect(ErrCode::Value::RuntimeInitFailed);
+    }
+    return NodeOwner.getRegistry()->addAsyncPin(*Node);
+  }
+
+  /// Release a pin that `addAsyncPin` added. Never deletes the instance. If its
+  /// owner terminated it and no pin remains, it waits for a module collection.
+  /// Another thread can delete the instance at once, so the caller does not use
+  /// it again.
+  void releaseAsyncPin() const noexcept {
+    auto *const Node = NodeOwner.getNode();
+    assuming(Node != nullptr);
+    NodeOwner.getRegistry()->releaseAsyncPin(*Node);
   }
 
   /// The node of this instance, or null if it has none.

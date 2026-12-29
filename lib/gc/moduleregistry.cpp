@@ -34,6 +34,14 @@ Expect<void> ModuleRegistry::addHolder(ModuleNode &N) noexcept {
   return Graph.addHolder(N);
 }
 
+Expect<void> ModuleRegistry::addAsyncPin(ModuleNode &N) noexcept {
+  return Graph.addAsyncPin(N);
+}
+
+void ModuleRegistry::releaseAsyncPin(ModuleNode &N) noexcept {
+  Graph.releaseAsyncPin(N);
+}
+
 bool ModuleRegistry::releaseOwner(ModuleNode &N) noexcept {
   return Graph.releaseOwner(N);
 }

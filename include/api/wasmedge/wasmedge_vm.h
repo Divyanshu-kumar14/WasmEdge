@@ -575,9 +575,11 @@ WasmEdge_VMGetFunctionType(const WasmEdge_VMContext *Cxt,
 /// After registering a WASM module in the VM context, you can call this
 /// function to get the function type by the functions' exported module names
 /// and function names until the VM context is reset.
-/// The returned function type contexts are linked to the context owned by the
-/// VM context, and the caller should __NOT__ call the
-/// `WasmEdge_FunctionTypeDelete` to destroy it.
+/// The returned function type context belongs to the module, and the caller
+/// should __NOT__ call the `WasmEdge_FunctionTypeDelete` to destroy it. It is
+/// valid while the module is registered. If another VM context with the same
+/// store can delete the module, the caller must synchronize its use of the
+/// function type with that deletion.
 ///
 /// This function is thread-safe.
 ///

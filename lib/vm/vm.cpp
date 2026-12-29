@@ -9,6 +9,7 @@
 #include "common/types.h"
 #include "executor/coredump.h"
 #include "executor/launch.h"
+#include "experimental/scope.hpp"
 #include "host/wasi/wasimodule.h"
 #include "plugin/plugin.h"
 #include "llvm/compiler.h"
@@ -628,13 +629,30 @@ Expect<std::vector<std::pair<ValVariant, ValType>>>
 VM::unsafeExecute(std::string_view ModName, std::string_view Func,
                   Span<const ValVariant> Params, Span<const ValType> ParamTypes,
                   Executor::AsyncCall *Call, uint32_t MaxResults) {
-  // Find module instance by name.
-  const auto *FindModInst = StoreRef.findModule(ModName);
+  // Find the module instance by name. The pin keeps it until the end of the
+  // call, also if another VM releases it.
+  using Runtime::Instance::ModuleInstance;
+  const auto Found = StoreRef.withModuleLocked(
+      ModName,
+      [](const ModuleInstance *ModInst) -> Expect<const ModuleInstance *> {
+        if (likely(ModInst != nullptr)) {
+          EXPECTED_TRY(ModInst->addAsyncPin());
+        }
+        return ModInst;
+      });
+  if (unlikely(!Found)) {
+    spdlog::error(Found.error());
+    spdlog::error(ErrInfo::InfoExecuting(ModName, Func));
+    return Unexpect(Found);
+  }
+  const auto *const FindModInst = *Found;
   if (unlikely(!FindModInst)) {
     spdlog::error(ErrCode::Value::WrongInstanceAddress);
     spdlog::error(ErrInfo::InfoExecuting(ModName, Func));
     return Unexpect(ErrCode::Value::WrongInstanceAddress);
   }
+  const cxx20::scope_exit Unpin(
+      [FindModInst]() noexcept { FindModInst->releaseAsyncPin(); });
   // Execute function and return values using the module instance.
   return unsafeExecute(FindModInst, Func, Params, ParamTypes, Call, MaxResults);
 }

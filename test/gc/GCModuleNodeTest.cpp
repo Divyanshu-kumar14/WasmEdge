@@ -755,6 +755,99 @@ TEST(GCModuleNodeTest, ReleaseStates) {
   }
 }
 
+TEST(GCModuleNodeTest, AsyncPins) {
+  // Test the async pins of a module.
+  //
+  //   1.  With an async pin, the owner release makes the module pending.
+  //   2.  The release of the last async pin leaves the module pending.
+  //   3.  A pending module refuses an async pin.
+  //   4.  A full count refuses an async pin and changes nothing.
+  //   5.  With both kinds, the import pin goes first. Nothing ends the module.
+  //   6.  With both kinds, the async pin goes first. The import pin ends the
+  //       module.
+  Graph G;
+
+  // 1. With an async pin, the owner release makes the module pending.
+  auto *N = makeNode(G);
+  ASSERT_NE(N, nullptr);
+  EXPECT_TRUE(G.addAsyncPin(*N));
+  EXPECT_TRUE(G.addAsyncPin(*N));
+  EXPECT_EQ(N->Word.load().AsyncPins, 2U);
+  EXPECT_EQ(N->Word.load().ImportPins, 0U);
+  G.releaseAsyncPin(*N);
+  EXPECT_EQ(N->Word.load().AsyncPins, 1U);
+  EXPECT_FALSE(G.releaseOwner(*N));
+  EXPECT_EQ(N->State.load(), NodeState::Pending);
+  EXPECT_EQ(G.getPendingCount(), 1U);
+
+  // 2. The release of the last async pin leaves the module pending.
+  G.releaseAsyncPin(*N);
+  EXPECT_FALSE(N->Word.load().hasPins());
+  EXPECT_EQ(N->State.load(), NodeState::Pending);
+  EXPECT_EQ(G.getPendingCount(), 1U);
+  EXPECT_EQ(G.getNodeCount(), 1U);
+
+  // 3. A pending module refuses an async pin.
+  {
+    const auto Before = N->Word.load();
+    const auto Res = G.addAsyncPin(*N);
+    ASSERT_FALSE(Res);
+    EXPECT_EQ(Res.error(), ErrCode::Value::ModuleReleased);
+    expectSame(N->Word.load(), Before);
+  }
+
+  // 4. A full count refuses an async pin and changes nothing.
+  {
+    auto *Full = makeNode(G);
+    ASSERT_NE(Full, nullptr);
+    for (uint32_t I = 0; I < 3; ++I) {
+      EXPECT_TRUE(G.addAsyncPin(*Full));
+    }
+    const auto Before = Full->Word.load();
+    const auto Res = G.addAsyncPin(*Full);
+    ASSERT_FALSE(Res);
+    EXPECT_EQ(Res.error(), ErrCode::Value::ModulePinLimit);
+    expectSame(Full->Word.load(), Before);
+    EXPECT_EQ(Full->State.load(), NodeState::Live);
+    for (uint32_t I = 0; I < 3; ++I) {
+      G.releaseAsyncPin(*Full);
+    }
+    EXPECT_TRUE(G.releaseOwner(*Full));
+    EXPECT_EQ(endNode(G, *Full).size(), 1U);
+  }
+
+  // 5. With both kinds, the import pin goes first. Nothing ends the module.
+  {
+    auto *Both = makeNode(G);
+    ASSERT_NE(Both, nullptr);
+    EXPECT_TRUE(G.addHolder(*Both));
+    EXPECT_TRUE(G.addAsyncPin(*Both));
+    EXPECT_FALSE(G.releaseOwner(*Both));
+    EXPECT_FALSE(G.releaseDependent(*Both));
+    G.releaseAsyncPin(*Both);
+    EXPECT_FALSE(Both->Word.load().hasPins());
+    EXPECT_EQ(Both->State.load(), NodeState::Pending);
+    EXPECT_EQ(G.getPendingCount(), 2U);
+  }
+
+  // 6. With both kinds, the async pin goes first. The import pin ends the
+  // module.
+  {
+    auto *Both = makeNode(G);
+    ASSERT_NE(Both, nullptr);
+    EXPECT_TRUE(G.addHolder(*Both));
+    EXPECT_TRUE(G.addAsyncPin(*Both));
+    EXPECT_FALSE(G.releaseOwner(*Both));
+    G.releaseAsyncPin(*Both);
+    EXPECT_EQ(Both->State.load(), NodeState::Pending);
+    EXPECT_EQ(G.getPendingCount(), 3U);
+    EXPECT_TRUE(G.releaseDependent(*Both));
+    EXPECT_EQ(Both->State.load(), NodeState::DeletingQueued);
+    EXPECT_EQ(G.getPendingCount(), 2U);
+    EXPECT_EQ(endNode(G, *Both).size(), 1U);
+  }
+}
+
 TEST(GCModuleNodeTest, FreedNodeLosesItsId) {
   // Test the free and the reuse of a node.
   //

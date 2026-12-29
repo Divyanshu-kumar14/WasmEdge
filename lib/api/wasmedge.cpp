@@ -4014,14 +4014,19 @@ WasmEdge_VMGetFunctionTypeRegistered(const WasmEdge_VMContext *Cxt,
                                      const WasmEdge_String ModuleName,
                                      const WasmEdge_String FuncName) noexcept {
   if (Cxt) {
-    const auto *ModInst =
-        Cxt->VM.getStoreManager().findModule(genStrView(ModuleName));
-    if (ModInst != nullptr) {
-      const auto *FuncInst = ModInst->findFuncExports(genStrView(FuncName));
-      if (FuncInst != nullptr) {
-        return toFuncTypeCxt(&FuncInst->getFuncType());
-      }
-    }
+    // Another VM can delete the module when the lock of the store drops.
+    return Cxt->VM.getStoreManager().withModuleLocked(
+        genStrView(ModuleName),
+        [&](const auto *ModInst) -> const WasmEdge_FunctionTypeContext * {
+          if (ModInst != nullptr) {
+            const auto *FuncInst =
+                ModInst->findFuncExports(genStrView(FuncName));
+            if (FuncInst != nullptr) {
+              return toFuncTypeCxt(&FuncInst->getFuncType());
+            }
+          }
+          return nullptr;
+        });
   }
   return nullptr;
 }

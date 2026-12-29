@@ -7212,6 +7212,53 @@ TEST(APIUnitTest, VMDeleteRegisteredModule) {
   }
 }
 
+TEST(APIUnitTest, NamedQueryRacesRelease) {
+  // Test queries of a function type by name while another VM with the same
+  // store deletes the module. The result is null or a type. The test does not
+  // read the type, because the module can be gone then. Best-effort race.
+  WasmEdge_StoreContext *Store = WasmEdge_StoreCreate();
+  WasmEdge_VMContext *Reader = WasmEdge_VMCreate(nullptr, Store);
+  WasmEdge_VMContext *Owner = WasmEdge_VMCreate(nullptr, Store);
+  const WasmEdge_String ModName = WasmEdge_StringWrap("m", 1);
+  const WasmEdge_String FuncName = WasmEdge_StringWrap("add_func", 8);
+  const auto Register = [&] {
+    return WasmEdge_ResultOK(WasmEdge_VMRegisterModuleFromBuffer(
+        Owner, ModName, Provider1Wasm.data(),
+        static_cast<uint32_t>(Provider1Wasm.size())));
+  };
+  const auto Query = [&] {
+    return WasmEdge_VMGetFunctionTypeRegistered(Reader, ModName, FuncName) !=
+           nullptr;
+  };
+
+  EXPECT_FALSE(Query());
+  std::atomic<bool> Started{false};
+  std::atomic<bool> Stop{false};
+  std::thread Thread([&] {
+    while (!Stop) {
+      static_cast<void>(Query());
+      Started = true;
+    }
+  });
+  while (!Started) {
+    std::this_thread::yield();
+  }
+  for (int Round = 0; Round < 500; ++Round) {
+    EXPECT_TRUE(Register());
+    WasmEdge_VMDeleteRegisteredModule(Owner, ModName);
+  }
+  Stop = true;
+  Thread.join();
+
+  EXPECT_FALSE(Query());
+  EXPECT_TRUE(Register());
+  EXPECT_TRUE(Query());
+  WasmEdge_VMDelete(Owner);
+  EXPECT_FALSE(Query());
+  WasmEdge_VMDelete(Reader);
+  WasmEdge_StoreDelete(Store);
+}
+
 TEST(APIUnitTest, TypedHostContainerIsRefused) {
   // Test that a host table and a host global take no reference of a defined
   // type, because its index needs a module. The same calls take the abstract

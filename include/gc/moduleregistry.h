@@ -52,6 +52,8 @@ public:
   WASMEDGE_EXPORT Expect<void> addEdge(ModuleNode &Importer,
                                        ModuleNode &Provider) noexcept;
   WASMEDGE_EXPORT Expect<void> addHolder(ModuleNode &N) noexcept;
+  WASMEDGE_EXPORT Expect<void> addAsyncPin(ModuleNode &N) noexcept;
+  WASMEDGE_EXPORT void releaseAsyncPin(ModuleNode &N) noexcept;
   [[nodiscard]] WASMEDGE_EXPORT bool releaseOwner(ModuleNode &N) noexcept;
   [[nodiscard]] WASMEDGE_EXPORT bool releaseDependent(ModuleNode &N) noexcept;
   WASMEDGE_EXPORT void beginDelete(ModuleNode &N) noexcept;
