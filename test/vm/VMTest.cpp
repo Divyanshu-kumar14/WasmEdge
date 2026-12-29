@@ -3324,7 +3324,8 @@ TEST(VMTest, CleanupKeepsPeerRegistrations) {
   // Test a cleanup of a VM while another VM with the same store runs a call.
   //
   //   1.  The names of the VM are gone, and its new WASI module is registered.
-  //   2.  The module of the other VM stays, and a new call of it works.
+  //   2.  The modules of the other VM stay, also under a name that the VM still
+  //       has a record of, and a new call works.
   //   3.  The held call ends as usual.
   //   4.  The VM runs a WASI call and calls a newly registered module.
   // (module
@@ -3359,6 +3360,11 @@ TEST(VMTest, CleanupKeepsPeerRegistrations) {
   ASSERT_TRUE(Peer.registerModule(Host));
   ASSERT_TRUE(Peer.registerModule("peer", NamedWasm));
   const auto *const PeerMod = Store.findModule("peer");
+  // The record of the VM is stale when the peer takes the name.
+  ASSERT_TRUE(TestVM.registerModule("stale", ConstFuncWasm));
+  ASSERT_TRUE(Store.unregisterModule("stale"));
+  ASSERT_TRUE(Peer.registerModule("stale", ConstFuncWasm));
+  const auto *const StaleMod = Store.findModule("stale");
   const auto Call = [&Peer] {
     const auto Res = Peer.execute("peer", "f");
     ASSERT_TRUE(Res);
@@ -3378,6 +3384,7 @@ TEST(VMTest, CleanupKeepsPeerRegistrations) {
   // 2.
   EXPECT_EQ(Store.findModule("host"), &Host);
   EXPECT_EQ(Store.findModule("peer"), PeerMod);
+  EXPECT_EQ(Store.findModule("stale"), StaleMod);
   Call();
 
   // 3.
