@@ -166,9 +166,11 @@ private:
   friend class Executor::Executor;
   friend class Instance::ModuleInstance;
 
-  /// One entry. The module is alive while a thread that holds the lock of the
-  /// store sees its entry. But its link can be gone already, because a release
-  /// removes the link first.
+  /// One entry. While a thread holds the lock of the store and sees an entry,
+  /// the node of the module is in the state `Live`. This is because
+  /// `terminate()` and the destructor of the module remove all its entries
+  /// before they release the owner. But the link of the entry can be gone
+  /// already, because a release removes the link first.
   struct Registration {
     const Instance::ModuleInstance *ModInst;
     RegistrationId Id;

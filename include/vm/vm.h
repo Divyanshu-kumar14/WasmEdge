@@ -117,6 +117,10 @@ public:
   /// store that another party made under the name stays. Fails with
   /// WrongVMWorkflow if the VM has no registration of the name.
   ///
+  /// If another party removed the entry of a module that this VM instantiated,
+  /// and the VM registered the name again, then a later call for the name can
+  /// succeed again.
+  ///
   /// The module stays in memory while another module imports from it or a call
   /// by name runs it. A built-in or plug-in module loses only its name. It
   /// lives until the cleanup or the end of the VM. A module of the embedder is

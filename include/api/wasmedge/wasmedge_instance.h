@@ -82,7 +82,8 @@ WasmEdge_ModuleInstanceCreate(const WasmEdge_String ModuleName)
 /// thread that ends the last importer. It can start executions, but it cannot
 /// wait for an asynchronous one, and it cannot reset or delete a VM or delete
 /// an executor. It must not wait for work of the host that needs the finalizer
-/// to return first.
+/// to return first. In this version, a delete during a call by name of a VM
+/// can leave the instance in memory, and then the finalizer does not run.
 ///
 /// \returns pointer to context, NULL if failed.
 WASMEDGE_CAPI_EXPORT extern WasmEdge_ModuleInstanceContext *
@@ -567,6 +568,9 @@ WASMEDGE_CAPI_EXPORT extern WasmEdge_Result WasmEdge_ModuleInstanceAddGlobal(
 /// __NOT__ be used.
 /// If the module instance has been registered in one or more store contexts,
 /// it will be automatically unregistered.
+/// In this version, if you delete the instance during a call by name of a VM
+/// that runs it, the instance can stay in memory. Its finalizer then does not
+/// run.
 ///
 /// \param Cxt the WasmEdge_ModuleInstanceContext to destroy.
 WASMEDGE_CAPI_EXPORT extern void WasmEdge_ModuleInstanceDelete(

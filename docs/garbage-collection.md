@@ -53,7 +53,7 @@ module can import from it. `Executor::registerModule` gives `RuntimeInitFailed`
 for it. If the built-in host modules of a C++ VM get no record, the same applies
 to them.
 
-These C functions create a module instance:
+These C functions create a host module instance:
 
 - `WasmEdge_ModuleInstanceCreate`
 - `WasmEdge_ModuleInstanceCreateWithData`
@@ -251,6 +251,20 @@ or through the store. In C++, `VM::unregisterModule` gives `WrongVMWorkflow` for
 such a name, and for an unknown name. `WasmEdge_ModuleInstanceDelete` still
 removes the registrations of an instance that you own.
 
+The deletion of the name of the WASI module or of a plug-in module removes only
+the entry of the store. The module lives until the cleanup or the end of the VM.
+`WasmEdge_VMGetImportModuleContext` still gives the WASI module. Before, the
+deletion ended the module.
+
+In C++, `VM::unregisterModule` for an instance that you made and registered in
+the VM now removes its entry in the store. Before, it gave success and did
+nothing.
+
+Another party can remove the entry of a Wasm module that the VM registered. If
+the VM then registers the name again, it has two registrations of that name.
+Each deletion removes the newest one. So a later deletion of the same name can
+succeed again.
+
 ### Cleanup on a shared store
 
 The cleanup of a VM on a store that the VM does not own removes only the
@@ -267,10 +281,16 @@ A call by name, such as `WasmEdge_VMExecuteRegistered`, keeps its module alive.
 An asynchronous one does so from the time that its worker finds the module.
 
 Another VM on the same store, or the owner of the instance, can release the
-module during the call. The end of the call then does not end the module. If no
-importer of the module ends after the call, the module stays in memory until a
-later version collects modules. Its finalizer and the destructors of its host
-functions do not run before that.
+module during the call. The end of the call then does not end the module. If
+one of these ends after the call, the module can still end then:
+
+- An importer of the module.
+- An execution of a function of the module that `Executor::asyncInvoke` or
+  `WasmEdge_ExecutorAsyncInvoke` started.
+
+If something else still keeps the module, it does not end. A module that does
+not end stays in memory until a later version collects modules. Its finalizer
+and the destructors of its host functions do not run before that.
 
 ## Tables, globals, and memories
 
