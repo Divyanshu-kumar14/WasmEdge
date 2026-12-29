@@ -210,7 +210,14 @@ struct LayoutDigest {
     WASMEDGE_LAYOUT(Runtime::Instance::DataInstance, offsetof(T, EntryMtx),
                     offsetof(T, Off), offsetof(T, Data), offsetof(T, Dropped));
     WASMEDGE_LAYOUT(Runtime::StoreManager, offsetof(T, Mutex),
-                    offsetof(T, NamedMod), offsetof(T, FailedMod));
+                    offsetof(T, NamedMod), offsetof(T, LastId),
+                    offsetof(T, Handle), offsetof(T, FailedMod));
+    WASMEDGE_LAYOUT(Runtime::StoreManager::Registration, offsetof(T, ModInst),
+                    offsetof(T, Id));
+    WASMEDGE_LAYOUT(Runtime::StoreHandle, offsetof(T, Mutex),
+                    offsetof(T, Store));
+    WASMEDGE_LAYOUT(Runtime::Instance::ModuleInstance::StoreLink,
+                    offsetof(T, Handle), offsetof(T, Name));
     WASMEDGE_LAYOUT(Runtime::HostFunctionBase, offsetof(T, DefType),
                     offsetof(T, Cost));
     WASMEDGE_LAYOUT(Runtime::CallingFrame, offsetof(T, Exec),

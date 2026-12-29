@@ -474,7 +474,7 @@ template <typename T> inline WasmEdge_Async *genAsync(T &&Launch) noexcept {
 
 // Helper function for retrieving exported maps.
 template <typename T>
-inline uint32_t fillMap(const std::map<std::string, T *, std::less<>> &Map,
+inline uint32_t fillMap(const std::map<std::string, T, std::less<>> &Map,
                         WasmEdge_String *Names, const uint32_t Len) noexcept {
   uint32_t I = 0;
   for (auto &&Pair : Map) {

@@ -34,6 +34,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -60,6 +61,10 @@ namespace Runtime {
 
 class StoreManager;
 class CallingFrame;
+struct StoreHandle;
+
+/// Id of one registration, unique in its store. 0 is no registration.
+using RegistrationId = uint64_t;
 
 namespace Instance {
 
@@ -959,62 +964,31 @@ protected:
   bool isContextBuilt() const noexcept { return ModCtx.ModuleInst != nullptr; }
 
   friend class Runtime::StoreManager;
-  using LinkedStoreKey = std::pair<StoreManager *, std::string>;
-  /// Compares keys as views, so that a lookup does not build a string.
-  struct LinkedStoreLess {
-    using is_transparent = void;
-    using View = std::pair<StoreManager *, std::string_view>;
-    bool operator()(const View &L, const View &R) const noexcept {
-      if (L.first != R.first) {
-        return std::less<StoreManager *>{}(L.first, R.first);
-      }
-      return L.second < R.second;
-    }
-  };
-  using BeforeModuleDestroyCallback = void(const LinkedStoreKey &Key,
-                                           const ModuleInstance *Mod);
-  /// Link to the store during registration. Fails with ModuleReleased, and adds
-  /// no link, after the release of this instance started.
-  Expect<void> linkStore(StoreManager *Store, std::string_view Name,
-                         BeforeModuleDestroyCallback Callback) {
+  /// Link to the store of `Handle` during the registration `Id` under the name
+  /// `Name`. Fails with ModuleReleased, and adds no link, after the release of
+  /// this instance started.
+  Expect<void> linkStore(std::shared_ptr<StoreHandle> Handle,
+                         std::string_view Name, RegistrationId Id) {
     std::unique_lock Lock(LinkMutex);
     const auto *Node = NodeOwner.getNode();
     if (unlikely(Node != nullptr && Node->Word.load().Closing)) {
       return Unexpect(ErrCode::Value::ModuleReleased);
     }
-    LinkedStore.insert_or_assign(LinkedStoreKey{Store, std::string(Name)},
-                                 Callback);
+    const LinkedStoreKey Key{Handle.get(), Id};
+    LinkedStore.emplace(Key, StoreLink{std::move(Handle), std::string(Name)});
     return {};
   }
 
-  void unlinkStore(StoreManager *Store, std::string_view Name) noexcept {
-    // Unlink a specific (Store, Name) entry without an allocation.
+  /// Remove the link of one registration, if it is still there. Allocates
+  /// nothing.
+  void unlinkStore(const StoreHandle *Handle, RegistrationId Id) noexcept {
     std::unique_lock Lock(LinkMutex);
-    const auto Iter = LinkedStore.find(LinkedStoreLess::View{Store, Name});
-    if (Iter != LinkedStore.end()) {
-      LinkedStore.erase(Iter);
-    }
+    LinkedStore.erase(LinkedStoreKey{Handle, Id});
   }
 
-  void unlinkAllStores() noexcept {
-    // The callback takes the lock of the store, so it runs without the mutex.
-    // A temporary container can allocate, even an empty one.
-    auto *const Node = NodeOwner.getNode();
-    while (true) {
-      std::unique_lock Lock(LinkMutex);
-      // No link is added from here on, so each one left can only leave the map.
-      if (Node != nullptr) {
-        Node->Word.setClosing();
-      }
-      if (LinkedStore.empty()) {
-        return;
-      }
-      auto Link = LinkedStore.extract(LinkedStore.begin());
-      Lock.unlock();
-      assuming(Link.mapped());
-      Link.mapped()(Link.key(), this);
-    }
-  }
+  /// Refuse new links, and remove each link and its entry in the store.
+  /// Allocates nothing. Defined in storemgr.h, because it needs the store.
+  inline void unlinkAllStores() noexcept;
 
   /// Make room for `Count` more dependencies. Only the thread that instantiates
   /// this instance calls it. Fails with RuntimeInitFailed if this instance has
@@ -1127,11 +1101,15 @@ protected:
   /// Filesystem provided by this module as a WASI module.
   const Host::FileSystem *FileSys = nullptr;
 
-  /// Linked store. Key is (StoreManager*, RegisteredName) to support
-  /// the same module registered under multiple alias names.
-  std::map<LinkedStoreKey, std::function<BeforeModuleDestroyCallback>,
-           LinkedStoreLess>
-      LinkedStore;
+  /// One registration of this module in a store. The handle outlives the store.
+  struct StoreLink {
+    std::shared_ptr<StoreHandle> Handle;
+    std::string Name;
+  };
+  using LinkedStoreKey = std::pair<const StoreHandle *, RegistrationId>;
+  /// The links of this module. A store can have more than one of them, because
+  /// it can list the module under several names.
+  std::map<LinkedStoreKey, StoreLink> LinkedStore;
   /// Guards `LinkedStore` only. A thread can take it under the lock of a store,
   /// and never while it holds `Mutex`.
   mutable std::mutex LinkMutex;
@@ -1150,3 +1128,6 @@ protected:
 } // namespace Instance
 } // namespace Runtime
 } // namespace WasmEdge
+
+// Defines unlinkAllStores() for each user of this file.
+#include "runtime/storemgr.h"
