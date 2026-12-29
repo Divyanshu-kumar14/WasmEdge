@@ -292,9 +292,9 @@ WasmEdge_ExecutorRegisterImportWithAlias(
 /// If the `Returns` buffer length is smaller than the arity of the function,
 /// the overflowed return values will be discarded.
 ///
-/// The executor retains each struct and each array that it writes to
-/// `Returns`, until the caller releases it. See `WasmEdge_ExecutorReleaseRef`.
-/// It retains no discarded value.
+/// The executor retains each struct, array, exception, and function that it
+/// writes to `Returns`, until the caller releases it. See
+/// `WasmEdge_ExecutorReleaseRef`. It retains no discarded value.
 ///
 /// \param Cxt the WasmEdge_ExecutorContext.
 /// \param FuncCxt the function instance context to invoke.
@@ -334,42 +334,50 @@ WasmEdge_ExecutorAsyncInvoke(WasmEdge_ExecutorContext *Cxt,
                              const WasmEdge_Value *Params,
                              const uint32_t ParamLen) WASMEDGE_CAPI_NOEXCEPT;
 
-/// Release one retention of a struct or an array.
+/// Release one retention of a reference.
 ///
-/// An object that the runtime gives to the host stays valid in one of three
+/// A reference that the runtime gives to the host stays valid in one of three
 /// ways:
 ///
-/// - Retained: the executor keeps the object alive until a release or until the
-///   deletion of the executor. The functions that invoke a WASM function and
-///   wait for it, and the functions with the suffix `Retained`, give retained
-///   references.
+/// - Retained: the executor keeps the reference until a release, until
+///   `WasmEdge_ExecutorReleaseAllRefs`, or until the deletion of the executor.
+///   The functions that invoke a WASM function and wait for it, and the
+///   functions with the suffix `Retained`, give retained references.
 /// - Owned by the handle: a WasmEdge_Async keeps the results of its execution
-///   alive until its deletion. `WasmEdge_AsyncGet` gives these.
-/// - Borrowed: nothing keeps the object alive for the host. The parameters of a
+///   until its deletion. `WasmEdge_AsyncGet` gives these.
+/// - Borrowed: nothing keeps the reference for the host. The parameters of a
 ///   host function are valid until it returns. The getters without the suffix
-///   give a null reference instead of a struct or an array.
+///   give a null reference instead of a struct, an array, or an exception. They
+///   give a borrowed function reference. It is valid only while the caller owns
+///   the module instance of the function.
 ///
-/// The runtime retains a struct or an array whatever its value type is, so also
-/// one that the WASM code converted to an externref. It retains no other value,
-/// such as a function, an i31, a null reference, or an external reference of
-/// the host.
+/// The runtime retains a struct, an array, an exception, or a function whatever
+/// its value type is, so also one that the WASM code converted to an externref.
+/// It retains no other value, such as an i31, a null reference, or an external
+/// reference of the host.
 ///
-/// Each retention is independent. If the host got the same object three times,
-/// it releases it three times. A VM and its executor share their retentions.
-/// Two other executors do not.
+/// A retained function or exception reference keeps the module instance of the
+/// function or of the tag of the exception. So if the host never releases it,
+/// the module instance stays. It does not keep a function that no module
+/// instance owns.
+///
+/// Each retention is independent. If the host got the same reference three
+/// times, it releases it three times. A VM and its executor share their
+/// retentions. Two other executors do not.
 ///
 /// This function compares only the bits of the reference, not its value type.
-/// So the value can also be one that was released before, also if its object is
+/// So the value can also be one that was released before, also if its target is
 /// already freed. The bits of a freed object come back for a new one only after
 /// about four billion allocations, and then this function can release the new
 /// one. Release only what this executor retained. The runtime cannot always
 /// detect another value.
 ///
-/// After the last retention of an object ends, the value can be used only with
-/// the release functions. Any other use is undefined, and the runtime does not
-/// always detect it. The exception is a host function that still runs: it can
-/// release a reference that it returns or still uses. The object stays valid
-/// until the host function returns.
+/// After the last retention of an object or an exception ends, the value can be
+/// used only with the release functions. Any other use is undefined, and the
+/// runtime does not always detect it. The exception is a host function that
+/// still runs: it can release a reference that it returns or still uses. The
+/// reference stays valid until the host function returns. A function reference
+/// with no retention left is a borrowed one.
 ///
 /// This function is thread-safe.
 ///
@@ -377,7 +385,7 @@ WasmEdge_ExecutorAsyncInvoke(WasmEdge_ExecutorContext *Cxt,
 /// \param Ref the WasmEdge_Value with the reference to release.
 ///
 /// \returns true if the function released a retention. False if the executor
-/// retains no object with this value, or if the `Cxt` is NULL.
+/// has no retention of this value, or if the `Cxt` is NULL.
 WASMEDGE_CAPI_EXPORT extern bool
 WasmEdge_ExecutorReleaseRef(WasmEdge_ExecutorContext *Cxt,
                             const WasmEdge_Value Ref) WASMEDGE_CAPI_NOEXCEPT;
@@ -456,6 +464,11 @@ WasmEdge_StoreCreate(void) WASMEDGE_CAPI_NOEXCEPT;
 ///
 /// \param Cxt the WasmEdge_StoreContext.
 /// \param Name the module name WasmEdge_String.
+///
+/// The result is borrowed. It is valid only while the owner of the module
+/// instance does not delete it. The name is no authority: a registration can
+/// end and another module instance can then take the same name. So do not take
+/// the name as proof of which module instance this is.
 ///
 /// \returns pointer to the module instance context. NULL if not found.
 WASMEDGE_CAPI_EXPORT extern const WasmEdge_ModuleInstanceContext *
@@ -643,10 +656,11 @@ WasmEdge_AsyncGet(const WasmEdge_Async *Cxt, WasmEdge_Value *Returns,
 /// references.
 ///
 /// This function does the same as `WasmEdge_AsyncGet`. In addition, `Producer`
-/// retains each struct and each array that this function writes to `Returns`,
-/// until the caller releases it. See `WasmEdge_ExecutorReleaseRef`. So the
-/// values stay valid after the deletion of the WasmEdge_Async. Each call adds
-/// one retention for each of them, and a discarded value gets none.
+/// retains each struct, array, exception, and function that this function
+/// writes to `Returns`, until the caller releases it. See
+/// `WasmEdge_ExecutorReleaseRef`. So the values stay valid after the deletion
+/// of the WasmEdge_Async. Each call adds one retention for each of them, and a
+/// discarded value gets none.
 ///
 /// `Producer` can be another executor than the one of the execution. For the
 /// executor of a VM, use `WasmEdge_VMGetExecutorContext`.

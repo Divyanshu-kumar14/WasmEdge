@@ -1581,6 +1581,316 @@ TEST(APIUnitTest, AsyncGetRetainedOutlivesHandle) {
   EXPECT_TRUE(WaitForCycle(Kept, 9));
 }
 
+// (module
+//   (type $f (func (result i32)))
+//   (table (export "t") 1 funcref)
+//   (global (export "g") funcref (ref.func $a))
+//   (elem (i32.const 0) $a)
+//   (func $a (type $f) i32.const 11)
+//   (func (export "get") (result funcref) ref.func $a)
+//   (func (export "pass") (param externref) (result externref) local.get 0))
+const std::array<uint8_t, 114> FuncRefWasm{
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0e, 0x03, 0x60,
+    0x00, 0x01, 0x7f, 0x60, 0x00, 0x01, 0x70, 0x60, 0x01, 0x6f, 0x01, 0x6f,
+    0x03, 0x04, 0x03, 0x00, 0x01, 0x02, 0x04, 0x04, 0x01, 0x70, 0x00, 0x01,
+    0x06, 0x06, 0x01, 0x70, 0x00, 0xd2, 0x00, 0x0b, 0x07, 0x16, 0x04, 0x01,
+    0x74, 0x01, 0x00, 0x01, 0x67, 0x03, 0x00, 0x03, 0x67, 0x65, 0x74, 0x00,
+    0x01, 0x04, 0x70, 0x61, 0x73, 0x73, 0x00, 0x02, 0x09, 0x07, 0x01, 0x00,
+    0x41, 0x00, 0x0b, 0x01, 0x00, 0x0a, 0x10, 0x03, 0x04, 0x00, 0x41, 0x0b,
+    0x0b, 0x04, 0x00, 0xd2, 0x00, 0x0b, 0x04, 0x00, 0x20, 0x00, 0x0b, 0x00,
+    0x11, 0x04, 0x6e, 0x61, 0x6d, 0x65, 0x01, 0x04, 0x01, 0x00, 0x01, 0x61,
+    0x04, 0x04, 0x01, 0x00, 0x01, 0x66};
+
+/// A VM with an instance of FuncRefWasm, and another executor.
+struct FuncRefVM {
+  FuncRefVM() {
+    EXPECT_TRUE(WasmEdge_ResultOK(WasmEdge_VMLoadWasmFromBytes(
+        VM, WasmEdge_BytesWrap(FuncRefWasm.data(),
+                               static_cast<uint32_t>(FuncRefWasm.size())))));
+    EXPECT_TRUE(WasmEdge_ResultOK(WasmEdge_VMValidate(VM)));
+    EXPECT_TRUE(WasmEdge_ResultOK(WasmEdge_VMInstantiate(VM)));
+    const auto *const Mod = WasmEdge_VMGetActiveModule(VM);
+    Global =
+        WasmEdge_ModuleInstanceFindGlobal(Mod, WasmEdge_StringWrap("g", 1));
+    Table = WasmEdge_ModuleInstanceFindTable(Mod, WasmEdge_StringWrap("t", 1));
+  }
+  ~FuncRefVM() {
+    WasmEdge_ExecutorDelete(Other);
+    WasmEdge_VMDelete(VM);
+  }
+  FuncRefVM(const FuncRefVM &) = delete;
+  FuncRefVM &operator=(const FuncRefVM &) = delete;
+
+  /// The funcref that `get` returns.
+  WasmEdge_Value get() const {
+    WasmEdge_Value Ref = WasmEdge_ValueGenI32(0);
+    EXPECT_TRUE(WasmEdge_ResultOK(WasmEdge_VMExecute(
+        VM, WasmEdge_StringWrap("get", 3), nullptr, 0, &Ref, 1)));
+    return Ref;
+  }
+  /// The result of a call of the function of `Ref`.
+  int32_t call(WasmEdge_Value Ref) const {
+    WasmEdge_Value Result = WasmEdge_ValueGenI32(-1);
+    EXPECT_TRUE(WasmEdge_ResultOK(WasmEdge_ExecutorInvoke(
+        Ex, WasmEdge_ValueGetFuncRef(Ref), nullptr, 0, &Result, 1)));
+    return WasmEdge_ValueGetI32(Result);
+  }
+
+  WasmEdge_VMContext *const VM = WasmEdge_VMCreate(nullptr, nullptr);
+  /// The executor of the VM.
+  WasmEdge_ExecutorContext *const Ex = WasmEdge_VMGetExecutorContext(VM);
+  WasmEdge_ExecutorContext *const Other =
+      WasmEdge_ExecutorCreate(nullptr, nullptr);
+  WasmEdge_GlobalInstanceContext *Global = nullptr;
+  WasmEdge_TableInstanceContext *Table = nullptr;
+};
+
+TEST(APIUnitTest, FuncRefIsRetained) {
+  // Test the retention of a funcref.
+  //
+  //   1.  Each way that retains gives one root, which one release ends.
+  //   2.  Two retentions need two releases.
+  //   3.  The release of an array counts the funcrefs.
+  //   4.  A retained funcref names its function after the slot changed.
+  WasmEdge::Subprocess::runWithPendingModules([] {
+    const FuncRefVM Env;
+
+    // 1.
+    for (const int Way : {0, 1, 2, 3}) {
+      WasmEdge_Value Ref = WasmEdge_ValueGenI32(0);
+      WasmEdge_ExecutorContext *Ex = Env.Ex;
+      if (Way == 0) {
+        Ref = Env.get();
+      } else if (Way == 1) {
+        EXPECT_TRUE(WasmEdge_ResultOK(
+            WasmEdge_GlobalInstanceGetValueRetained(Ex, Env.Global, &Ref)));
+      } else if (Way == 2) {
+        EXPECT_TRUE(WasmEdge_ResultOK(
+            WasmEdge_TableInstanceGetDataRetained(Ex, Env.Table, &Ref, 0)));
+      } else {
+        Ex = Env.Other;
+        WasmEdge_Async *const Call = WasmEdge_VMAsyncExecute(
+            Env.VM, WasmEdge_StringWrap("get", 3), nullptr, 0);
+        EXPECT_TRUE(
+            WasmEdge_ResultOK(WasmEdge_AsyncGetRetained(Ex, Call, &Ref, 1)));
+        WasmEdge_AsyncDelete(Call);
+      }
+      EXPECT_FALSE(WasmEdge_ValueIsNullRef(Ref));
+      EXPECT_TRUE(WasmEdge_ExecutorReleaseRef(Ex, Ref));
+      EXPECT_FALSE(WasmEdge_ExecutorReleaseRef(Ex, Ref));
+    }
+
+    // 2.
+    const WasmEdge_Value First = Env.get();
+    const WasmEdge_Value Second = Env.get();
+    EXPECT_EQ(dropRoots(Env.Ex, First), 2U);
+    EXPECT_FALSE(WasmEdge_ExecutorReleaseRef(Env.Ex, Second));
+
+    // 3.
+    const WasmEdge_Value Refs[3] = {Env.get(), Env.get(),
+                                    WasmEdge_ValueGenI32(1)};
+    EXPECT_EQ(WasmEdge_VMReleaseRefs(Env.VM, Refs, 3), 2U);
+    EXPECT_EQ(WasmEdge_VMReleaseRefs(Env.VM, Refs, 3), 0U);
+
+    // 4.
+    WasmEdge_Value Kept = WasmEdge_ValueGenI32(0);
+    EXPECT_TRUE(WasmEdge_ResultOK(
+        WasmEdge_TableInstanceGetDataRetained(Env.Ex, Env.Table, &Kept, 0)));
+    EXPECT_TRUE(WasmEdge_ResultOK(WasmEdge_TableInstanceSetData(
+        Env.Table, WasmEdge_ValueGenFuncRef(nullptr), 0)));
+    EXPECT_EQ(Env.call(Kept), 11);
+    EXPECT_EQ(dropRoots(Env.Ex, Kept), 1U);
+  });
+}
+
+TEST(APIUnitTest, BorrowedValueHasNoRoot) {
+  // Test the values that no executor retains.
+  //
+  //   1.  A funcref of a plain getter.
+  //   2.  An external reference of each getter.
+  WasmEdge::Subprocess::runWithPendingModules([] {
+    const FuncRefVM Env;
+
+    // 1.
+    WasmEdge_Value Data = WasmEdge_ValueGenI32(0);
+    EXPECT_TRUE(
+        WasmEdge_ResultOK(WasmEdge_TableInstanceGetData(Env.Table, &Data, 0)));
+    for (const WasmEdge_Value Ref :
+         {WasmEdge_GlobalInstanceGetValue(Env.Global), Data}) {
+      EXPECT_FALSE(WasmEdge_ValueIsNullRef(Ref));
+      EXPECT_FALSE(WasmEdge_ExecutorReleaseRef(Env.Ex, Ref));
+    }
+
+    // 2.
+    uint32_t HostValue = 0;
+    const WasmEdge_Value Box = WasmEdge_ValueGenExternRef(&HostValue);
+    WasmEdge_GlobalTypeContext *const GlobalType = WasmEdge_GlobalTypeCreate(
+        WasmEdge_ValTypeGenExternRef(), WasmEdge_Mutability_Var);
+    WasmEdge_GlobalInstanceContext *const Global =
+        WasmEdge_GlobalInstanceCreate(GlobalType, Box);
+    WasmEdge_GlobalTypeDelete(GlobalType);
+    WasmEdge_LimitContext *const Limit = WasmEdge_LimitCreate(1, false);
+    WasmEdge_TableTypeContext *const TableType =
+        WasmEdge_TableTypeCreate(WasmEdge_ValTypeGenExternRef(), Limit);
+    WasmEdge_TableInstanceContext *const Table =
+        WasmEdge_TableInstanceCreateWithInit(TableType, Box);
+    WasmEdge_TableTypeDelete(TableType);
+    WasmEdge_LimitDelete(Limit);
+
+    WasmEdge_Value Out[5];
+    std::fill_n(Out, 5, WasmEdge_ValueGenI32(0));
+    EXPECT_TRUE(WasmEdge_ResultOK(WasmEdge_VMExecute(
+        Env.VM, WasmEdge_StringWrap("pass", 4), &Box, 1, &Out[0], 1)));
+    EXPECT_TRUE(WasmEdge_ResultOK(
+        WasmEdge_GlobalInstanceGetValueRetained(Env.Ex, Global, &Out[1])));
+    EXPECT_TRUE(WasmEdge_ResultOK(
+        WasmEdge_TableInstanceGetDataRetained(Env.Ex, Table, &Out[2], 0)));
+    WasmEdge_Async *const Call = WasmEdge_VMAsyncExecute(
+        Env.VM, WasmEdge_StringWrap("pass", 4), &Box, 1);
+    EXPECT_TRUE(
+        WasmEdge_ResultOK(WasmEdge_AsyncGetRetained(Env.Ex, Call, &Out[3], 1)));
+    WasmEdge_AsyncDelete(Call);
+    Out[4] = WasmEdge_GlobalInstanceGetValue(Global);
+    for (const WasmEdge_Value Ref : Out) {
+      EXPECT_EQ(WasmEdge_ValueGetExternRef(Ref), &HostValue);
+      EXPECT_FALSE(WasmEdge_ExecutorReleaseRef(Env.Ex, Ref));
+    }
+    WasmEdge_GlobalInstanceDelete(Global);
+    WasmEdge_TableInstanceDelete(Table);
+  });
+}
+
+// (module
+//   (import "host" "f" (func))
+//   (tag $e)
+//   (table (export "t") 1 exnref)
+//   (global $g (export "g") (mut exnref) (ref.null exn))
+//   (func $make (export "make") (result exnref)
+//     (block $h (result exnref)
+//       (try_table (catch_all_ref $h) (throw $e))
+//       unreachable))
+//   (func (export "keep")
+//     (global.set $g (call $make))
+//     (table.set 0 (i32.const 0) (global.get $g))))
+const std::array<uint8_t, 146> ExnRefWasm{
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x60,
+    0x00, 0x00, 0x60, 0x00, 0x01, 0x69, 0x02, 0x0a, 0x01, 0x04, 0x68, 0x6f,
+    0x73, 0x74, 0x01, 0x66, 0x00, 0x00, 0x03, 0x03, 0x02, 0x01, 0x00, 0x04,
+    0x04, 0x01, 0x69, 0x00, 0x01, 0x0d, 0x03, 0x01, 0x00, 0x00, 0x06, 0x06,
+    0x01, 0x69, 0x01, 0xd0, 0x69, 0x0b, 0x07, 0x17, 0x04, 0x01, 0x74, 0x01,
+    0x00, 0x01, 0x67, 0x03, 0x00, 0x04, 0x6d, 0x61, 0x6b, 0x65, 0x00, 0x01,
+    0x04, 0x6b, 0x65, 0x65, 0x70, 0x00, 0x02, 0x0a, 0x1d, 0x02, 0x0e, 0x00,
+    0x02, 0x69, 0x1f, 0x40, 0x01, 0x03, 0x00, 0x08, 0x00, 0x0b, 0x00, 0x0b,
+    0x0b, 0x0c, 0x00, 0x10, 0x01, 0x24, 0x00, 0x41, 0x00, 0x23, 0x00, 0x26,
+    0x00, 0x0b, 0x00, 0x22, 0x04, 0x6e, 0x61, 0x6d, 0x65, 0x01, 0x07, 0x01,
+    0x01, 0x04, 0x6d, 0x61, 0x6b, 0x65, 0x03, 0x06, 0x01, 0x01, 0x01, 0x00,
+    0x01, 0x68, 0x07, 0x04, 0x01, 0x00, 0x01, 0x67, 0x0b, 0x04, 0x01, 0x00,
+    0x01, 0x65};
+
+/// A VM with an instance of ExnRefWasm, and the host module that it imports.
+/// `Ended` counts the ends of the host module, which each importer keeps.
+struct ExnRefVM {
+  explicit ExnRefVM(uint32_t &Ended)
+      : Host(WasmEdge_ModuleInstanceCreateWithData(
+            WasmEdge_StringWrap("host", 4), &Ended,
+            [](void *Data) { ++*static_cast<uint32_t *>(Data); })) {
+    WasmEdge_FunctionTypeContext *const Type =
+        WasmEdge_FunctionTypeCreate(nullptr, 0, nullptr, 0);
+    const auto Nop = [](void *, const WasmEdge_CallingFrameContext *,
+                        const WasmEdge_Value *,
+                        WasmEdge_Value *) { return WasmEdge_Result_Success; };
+    EXPECT_TRUE(WasmEdge_ResultOK(WasmEdge_ModuleInstanceAddFunction(
+        Host, WasmEdge_StringWrap("f", 1),
+        WasmEdge_FunctionInstanceCreate(Type, Nop, nullptr, 0))));
+    WasmEdge_FunctionTypeDelete(Type);
+    EXPECT_TRUE(
+        WasmEdge_ResultOK(WasmEdge_VMRegisterModuleFromImport(VM, Host)));
+    EXPECT_TRUE(WasmEdge_ResultOK(WasmEdge_VMLoadWasmFromBytes(
+        VM, WasmEdge_BytesWrap(ExnRefWasm.data(),
+                               static_cast<uint32_t>(ExnRefWasm.size())))));
+    EXPECT_TRUE(WasmEdge_ResultOK(WasmEdge_VMValidate(VM)));
+    EXPECT_TRUE(WasmEdge_ResultOK(WasmEdge_VMInstantiate(VM)));
+    const auto *const Mod = WasmEdge_VMGetActiveModule(VM);
+    Global =
+        WasmEdge_ModuleInstanceFindGlobal(Mod, WasmEdge_StringWrap("g", 1));
+    Table = WasmEdge_ModuleInstanceFindTable(Mod, WasmEdge_StringWrap("t", 1));
+  }
+  /// The instance of ExnRefWasm ends first, unless it escaped.
+  ~ExnRefVM() {
+    WasmEdge_VMDelete(VM);
+    WasmEdge_ModuleInstanceDelete(Host);
+  }
+  ExnRefVM(const ExnRefVM &) = delete;
+  ExnRefVM &operator=(const ExnRefVM &) = delete;
+
+  /// Store an exnref in the global and in the table.
+  void keep() const {
+    EXPECT_TRUE(WasmEdge_ResultOK(WasmEdge_VMExecute(
+        VM, WasmEdge_StringWrap("keep", 4), nullptr, 0, nullptr, 0)));
+  }
+
+  WasmEdge_ModuleInstanceContext *const Host;
+  WasmEdge_VMContext *const VM = WasmEdge_VMCreate(nullptr, nullptr);
+  WasmEdge_GlobalInstanceContext *Global = nullptr;
+  WasmEdge_TableInstanceContext *Table = nullptr;
+};
+
+TEST(APIUnitTest, ExnRefGetters) {
+  // Test the getters of an exnref.
+  //
+  //   1.  The plain getters give a null reference of the nullable type, and the
+  //       module of the tag does not escape.
+  //   2.  The retained getters and a call give the exnref, which one release
+  //       ends.
+
+  // 1.
+  uint32_t Ended = 0;
+  {
+    const ExnRefVM Env(Ended);
+    Env.keep();
+    const WasmEdge_ValType Nullable = WasmEdge_TableTypeGetRefType(
+        WasmEdge_TableInstanceGetTableType(Env.Table));
+    WasmEdge_Value Data = WasmEdge_ValueGenI32(0);
+    EXPECT_TRUE(
+        WasmEdge_ResultOK(WasmEdge_TableInstanceGetData(Env.Table, &Data, 0)));
+    for (const WasmEdge_Value Ref :
+         {WasmEdge_GlobalInstanceGetValue(Env.Global), Data}) {
+      EXPECT_TRUE(WasmEdge_ValueIsNullRef(Ref));
+      EXPECT_TRUE(WasmEdge_ValTypeIsEqual(Ref.Type, Nullable));
+    }
+  }
+  EXPECT_EQ(Ended, 1U);
+
+  // 2.
+  WasmEdge::Subprocess::runWithPendingModules([] {
+    uint32_t Kept = 0;
+    {
+      const ExnRefVM Env(Kept);
+      Env.keep();
+      WasmEdge_ExecutorContext *const Ex =
+          WasmEdge_VMGetExecutorContext(Env.VM);
+      WasmEdge_Value Refs[3] = {WasmEdge_ValueGenI32(0),
+                                WasmEdge_ValueGenI32(0),
+                                WasmEdge_ValueGenI32(0)};
+      EXPECT_TRUE(WasmEdge_ResultOK(
+          WasmEdge_GlobalInstanceGetValueRetained(Ex, Env.Global, &Refs[0])));
+      EXPECT_TRUE(WasmEdge_ResultOK(
+          WasmEdge_TableInstanceGetDataRetained(Ex, Env.Table, &Refs[1], 0)));
+      EXPECT_TRUE(WasmEdge_ResultOK(WasmEdge_VMExecute(
+          Env.VM, WasmEdge_StringWrap("make", 4), nullptr, 0, &Refs[2], 1)));
+      for (const WasmEdge_Value Ref : Refs) {
+        EXPECT_FALSE(WasmEdge_ValueIsNullRef(Ref));
+        EXPECT_TRUE(WasmEdge_ExecutorReleaseRef(Ex, Ref));
+      }
+      for (const WasmEdge_Value Ref : Refs) {
+        EXPECT_FALSE(WasmEdge_ExecutorReleaseRef(Ex, Ref));
+      }
+    }
+    // The module of the tag escaped, so it still keeps the host module.
+    EXPECT_EQ(Kept, 0U);
+  });
+}
+
 TEST(APIUnitTest, String) {
   // Test to delete nullptr.
   WasmEdge_String Str = {/* Length */ 0, /* Buf */ nullptr};

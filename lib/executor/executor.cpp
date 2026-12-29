@@ -30,9 +30,13 @@ namespace Executor {
 
 namespace {
 
-/// Whether `Ref` refers to a struct or an array, whatever its type is.
-bool isObject(const RefVariant &Ref) noexcept {
-  return Runtime::Matcher::getDataHeader(Ref) != nullptr;
+/// Whether `Ref` refers to a live struct, array, exception, or function,
+/// whatever its type is.
+bool isRetainable(const RefVariant &Ref) noexcept {
+  const uint64_t Off = Ref.getOffset();
+  const auto *Heap = Runtime::RefHeap::getGlobal();
+  return Heap != nullptr && Heap->getHeader(Off) != nullptr &&
+         Runtime::RefHeap::getObjectKind(Off) != Runtime::HeapKind::ExternBox;
 }
 
 /// Room for `Count` host roots of `Producer`.
@@ -266,7 +270,7 @@ Executor::invoke(const Runtime::Instance::FunctionInstance *FuncInst,
       // No safepoint comes between the pop and the root.
       if (Call != nullptr) {
         Call->Results->set(Index, Ref);
-      } else if (isObject(Ref)) {
+      } else if (isRetainable(Ref)) {
         Retained->set(Index, Ref);
       }
       ValType RefType;
@@ -332,7 +336,7 @@ Expect<T> loadRetained(const void *Producer, Fn &&Load) noexcept {
   EXPECTED_TRY(const T Val, Load());
   const auto Ref = ValVariant(Val).template get<RefVariant>();
   Runtime::markEscaped(Ref, nullptr);
-  if (isObject(Ref)) {
+  if (isRetainable(Ref)) {
     Roots.set(0, Ref);
   }
   Roots.commit();
@@ -360,7 +364,7 @@ Expect<void> Executor::retainRefs(Span<const RefVariant> Refs) noexcept {
                reserveHostRoots(this, static_cast<uint32_t>(Refs.size())));
   for (uint32_t I = 0; I < Refs.size(); ++I) {
     Runtime::markEscaped(Refs[I], nullptr);
-    if (isObject(Refs[I])) {
+    if (isRetainable(Refs[I])) {
       Roots.set(I, Refs[I]);
     }
   }

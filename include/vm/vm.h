@@ -344,8 +344,8 @@ public:
   // take no lock of the VM, and the reset by `cleanup` releases nothing. See
   // the functions of `Executor` for the rules.
 
-  /// Release one retention of the struct or the array of `Ref`. Returns whether
-  /// there was one.
+  /// Release one retention of the reference `Ref`. Returns whether there was
+  /// one.
   bool releaseRef(const RefVariant &Ref) noexcept {
     return ExecutorEngine.releaseRef(Ref);
   }

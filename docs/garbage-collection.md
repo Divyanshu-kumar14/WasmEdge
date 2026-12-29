@@ -94,15 +94,15 @@ violation can block the process. The runtime does not detect a violation.
 
 ## References that the host gets
 
-The runtime must know which objects the host still uses. So each reference to an
-object reaches the host in one of three ways. `WasmEdge_ExecutorReleaseRef` has
-the exact rules.
+The runtime must know which references the host still uses. So each reference to
+an object, an exception, or a function reaches the host in one of three ways.
+`WasmEdge_ExecutorReleaseRef` has the exact rules.
 
-- Retained: the executor or the VM keeps the object until the host releases the
-  reference, or until the executor or the VM is deleted.
+- Retained: the executor or the VM keeps the reference until the host releases
+  it, or releases all references, or until the executor or the VM is deleted.
 - Owned by a handle: a `WasmEdge_Async` keeps its results until
   `WasmEdge_AsyncDelete`.
-- Borrowed: nothing keeps the object for the host. The parameters of a host
+- Borrowed: nothing keeps the reference for the host. The parameters of a host
   function are borrowed, and they are valid until the host function returns.
 
 A host reference is not an object. `WasmEdge_ValueGenExternRef` keeps one entry
@@ -111,24 +111,31 @@ number of entries is limited.
 
 ### Retained results
 
-Each synchronous call retains the objects that it gives as results. This is also
-true if the host ignores them, and if Wasm code converted an object to an
-`externref`. Release each one with `WasmEdge_ExecutorReleaseRef` or
+Each synchronous call retains the objects, the exception references, and the
+function references that it gives as results. If the host ignores a result, or
+if Wasm code converted an object to an `externref`, the call retains it too.
+Release each one with `WasmEdge_ExecutorReleaseRef` or
 `WasmEdge_VMReleaseRef`. A host that never releases keeps each object until it
-deletes the VM or the executor. `WasmEdge_VMCleanup` releases nothing. A result
-that does not fit in the `Returns` buffer is not retained.
+deletes the VM or the executor. A function reference or an exception reference
+also keeps the module instance of the function or of the tag.
+`WasmEdge_VMCleanup` releases nothing. A result that does not fit in the
+`Returns` buffer is not retained.
+
+Before, the runtime did not retain function references and exception references.
+A host that counts its releases must now release these too.
 
 ### Release of a reference
 
-One release ends one retention, so an object that the host got two times needs
+One release ends one retention, so a reference that the host got two times needs
 two releases. Release only what the same executor or VM retained, and only one
 time for each retention. The runtime cannot always detect a violation, because a
 release that is too much can end another retention of the same object.
 
-After the last retention of an object ends, use the reference only with the
-release functions. Any other use is undefined, and the runtime does not always
-detect it. There is one exception: if a host function releases a reference, it
-can use this reference until it returns.
+After the last retention of an object or an exception ends, use the reference
+only with the release functions. Any other use is undefined, and the runtime
+does not always detect it. There is one exception: if a host function releases a
+reference, it can use this reference until it returns. A function reference with
+no retention left is a borrowed one.
 
 Each reference has a number that is different for the next object in the same
 place of the reference heap. So the release of a stale reference, which is a
@@ -140,12 +147,44 @@ of a new object.
 ### Getters of tables and globals
 
 `WasmEdge_TableInstanceGetData` and `WasmEdge_GlobalInstanceGetValue` retain
-nothing. For an object, they give a null reference of the nullable type. To get
-the object, call `WasmEdge_TableInstanceGetDataRetained` or
-`WasmEdge_GlobalInstanceGetValueRetained`. A function reference is borrowed. It
-is valid while its module instance exists. After that, Wasm code that calls the
-function traps, and `WasmEdge_ValueGetFuncRef` gives NULL. This is also true if
-a new function takes the place in the reference heap.
+nothing. For an object or an exception, they give a null reference of the
+nullable type. To get the value, call `WasmEdge_TableInstanceGetDataRetained` or
+`WasmEdge_GlobalInstanceGetValueRetained`. Before, the plain getters gave an
+exception reference as it is.
+
+A function reference from a plain getter is borrowed. It is valid only while the
+caller owns its module instance. After the module instance ends, Wasm code that
+calls the function traps, and `WasmEdge_ValueGetFuncRef` gives NULL. If a new
+function takes the place in the reference heap, the same applies.
+
+`WasmEdge_StoreFindModule` also gives a borrowed result. The name of a module is
+no authority, because another module instance can take the name later.
+
+### Module instances that stay
+
+If a reference to a function or a tag of a module instance leaves it, the
+instance escapes. Examples are a reference that the host gets, and a reference
+that another module instance stores in its table or global. The runtime can
+still reference an escaped instance after you delete it or after its VM ends. So
+the instance can live on.
+
+In this version, the runtime does not free an escaped module instance that you
+deleted. It stays in memory until the process exits, and its finalizer and the
+destructors of its host functions do not run. A later version collects modules.
+When nothing references such an instance, that version frees it, and only then
+does the finalizer run. Before, the runtime could end the instance at its
+deletion.
+
+A host module that you construct in C++ and do not end with `terminate` must
+outlive each importer. An escaped importer can outlive its VM. So if the
+importers of a host module can escape, make the host module a heap object, and
+end it with `terminate`.
+
+### Standalone functions
+
+A function instance that no module instance owns is standalone. Add it to a
+module instance before any other thread uses it, or a reference to it. A
+retained function reference does not keep a standalone function instance.
 
 ## Host functions and finalizers
 
@@ -202,7 +241,8 @@ instance too, but with other rules. See "Calls by name".
 If you release an instance with `WasmEdge_ModuleInstanceDelete` or with the C++
 function `terminate` while something keeps it, its finalizer runs later. It runs
 on the thread that drops the last thing that keeps the instance, which can be
-the thread that ends the last importer. A call by name is an exception. A C++
+the thread that ends the last importer. A call by name is an exception, and so is
+an instance that escaped (see "Module instances that stay"). A C++
 instance that you `delete`, or that is a stack object or a class member, must
 live longer than each importer, each asynchronous execution of its functions,
 and each call by name that runs it.

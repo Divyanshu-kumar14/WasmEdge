@@ -102,6 +102,9 @@ class ComponentInstance;
 /// its holders, and the calls that run it by name: declare a host module before
 /// the VM or StoreManager that imports it. The destructor asserts that no pin
 /// is left.
+///
+/// An importer that escaped can outlive the VM. So a host module whose
+/// importers can escape must be a heap object that ends through terminate().
 class ModuleInstance {
 public:
   /// `Finalizer` runs in the destructor, on any thread that drops the last

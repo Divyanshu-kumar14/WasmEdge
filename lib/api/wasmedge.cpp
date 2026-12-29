@@ -365,13 +365,15 @@ inline constexpr uint32_t getTakenCount(const WasmEdge_Value *Val,
 }
 
 // Helper function for the value of a getter that retains nothing. The host
-// would not know when an object goes, so it gets a null reference instead. The
-// module of any other reference escapes.
+// would not know when an object or an exception goes, so it gets a null
+// reference instead. The module of a function escapes.
 inline WasmEdge_Value genBorrowedValue(const ValVariant &Val,
                                        const ValType &T) noexcept {
   if (T.isRefType()) {
     const auto Ref = Val.get<RefVariant>();
-    if (Runtime::RefHeap::isDataOffset(Ref.getOffset())) {
+    const uint64_t Off = Ref.getOffset();
+    if (Runtime::RefHeap::isDataOffset(Off) ||
+        Runtime::RefHeap::getObjectKind(Off) == Runtime::HeapKind::Exception) {
       return genWasmEdge_Value(RefVariant(), T.getNullableRef());
     }
     Runtime::markEscaped(Ref, nullptr);

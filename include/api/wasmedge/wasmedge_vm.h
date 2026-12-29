@@ -154,9 +154,9 @@ WasmEdge_VMRegisterModuleFromImportWithAlias(
 /// After calling this function, a new anonymous module instance owned by the VM
 /// is instantiated, and the old one will be destroyed.
 ///
-/// The VM retains each struct and each array that it writes to `Returns`, until
-/// the caller releases it. See `WasmEdge_VMReleaseRef`. It retains no discarded
-/// value.
+/// The VM retains each struct, array, exception, and function that it writes to
+/// `Returns`, until the caller releases it. See `WasmEdge_VMReleaseRef`. It
+/// retains no discarded value.
 ///
 /// This function is thread-safe.
 ///
@@ -186,9 +186,9 @@ WASMEDGE_CAPI_EXPORT extern WasmEdge_Result WasmEdge_VMRunWasmFromFile(
 /// After calling this function, a new anonymous module instance owned by the VM
 /// is instantiated, and the old one will be destroyed.
 ///
-/// The VM retains each struct and each array that it writes to `Returns`, until
-/// the caller releases it. See `WasmEdge_VMReleaseRef`. It retains no discarded
-/// value.
+/// The VM retains each struct, array, exception, and function that it writes to
+/// `Returns`, until the caller releases it. See `WasmEdge_VMReleaseRef`. It
+/// retains no discarded value.
 ///
 /// This function is thread-safe.
 ///
@@ -220,9 +220,9 @@ WasmEdge_VMRunWasmFromBytes(WasmEdge_VMContext *Cxt, const WasmEdge_Bytes Bytes,
 /// After calling this function, a new anonymous module instance owned by the VM
 /// is instantiated, and the old one will be destroyed.
 ///
-/// The VM retains each struct and each array that it writes to `Returns`, until
-/// the caller releases it. See `WasmEdge_VMReleaseRef`. It retains no discarded
-/// value.
+/// The VM retains each struct, array, exception, and function that it writes to
+/// `Returns`, until the caller releases it. See `WasmEdge_VMReleaseRef`. It
+/// retains no discarded value.
 ///
 /// This function is thread-safe.
 ///
@@ -448,9 +448,9 @@ WasmEdge_VMInstantiate(WasmEdge_VMContext *Cxt) WASMEDGE_CAPI_NOEXCEPT;
 /// buffer length is smaller than the arity of the function, the overflowed
 /// return values will be discarded.
 ///
-/// The VM retains each struct and each array that it writes to `Returns`, until
-/// the caller releases it. See `WasmEdge_VMReleaseRef`. It retains no discarded
-/// value.
+/// The VM retains each struct, array, exception, and function that it writes to
+/// `Returns`, until the caller releases it. See `WasmEdge_VMReleaseRef`. It
+/// retains no discarded value.
 ///
 /// This function is thread-safe.
 ///
@@ -477,9 +477,9 @@ WasmEdge_VMExecute(WasmEdge_VMContext *Cxt, const WasmEdge_String FuncName,
 /// is smaller than the arity of the function, the overflowed return values will
 /// be discarded.
 ///
-/// The VM retains each struct and each array that it writes to `Returns`, until
-/// the caller releases it. See `WasmEdge_VMReleaseRef`. It retains no discarded
-/// value.
+/// The VM retains each struct, array, exception, and function that it writes to
+/// `Returns`, until the caller releases it. See `WasmEdge_VMReleaseRef`. It
+/// retains no discarded value.
 ///
 /// This function is thread-safe.
 ///
@@ -849,7 +849,7 @@ WasmEdge_VMGetExecutorContext(WasmEdge_VMContext *Cxt) WASMEDGE_CAPI_NOEXCEPT;
 WASMEDGE_CAPI_EXPORT extern WasmEdge_StatisticsContext *
 WasmEdge_VMGetStatisticsContext(WasmEdge_VMContext *Cxt) WASMEDGE_CAPI_NOEXCEPT;
 
-/// Release one retention of a struct or an array.
+/// Release one retention of a reference.
 ///
 /// This function does the same as `WasmEdge_ExecutorReleaseRef` with the
 /// executor of the VM. See there for the rules.
@@ -859,8 +859,8 @@ WasmEdge_VMGetStatisticsContext(WasmEdge_VMContext *Cxt) WASMEDGE_CAPI_NOEXCEPT;
 /// \param Cxt the WasmEdge_VMContext.
 /// \param Ref the WasmEdge_Value with the reference to release.
 ///
-/// \returns true if the function released a retention. False if the VM retains
-/// no object with this value, or if the `Cxt` is NULL.
+/// \returns true if the function released a retention. False if the VM has no
+/// retention of this value, or if the `Cxt` is NULL.
 WASMEDGE_CAPI_EXPORT extern bool
 WasmEdge_VMReleaseRef(WasmEdge_VMContext *Cxt,
                       const WasmEdge_Value Ref) WASMEDGE_CAPI_NOEXCEPT;

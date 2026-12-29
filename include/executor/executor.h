@@ -258,12 +258,13 @@ public:
 
   /// Invoke a WASM function by function instance. `Call` is the async call that
   /// invokes the function, or null. It reserved the roots of the results. With
-  /// no async call, the executor retains each struct and each array in the
-  /// returned vector, also one of the type externref, until the caller releases
-  /// it. The vector has only the first `MaxResults` results. The call discards
-  /// the others and never retains them, so the caller gets no struct or array
-  /// without a root. If `Task` is not null, the call runs on this component
-  /// thread and stops with the stop state that the thread has at the time.
+  /// no async call, the executor retains each struct, array, exception, and
+  /// function in the returned vector, also one of the type externref, until the
+  /// caller releases it. The vector has only the first `MaxResults` results.
+  /// The call discards the others and never retains them, so the caller gets no
+  /// such reference without a root. If `Task` is not null, the call runs on
+  /// this component thread and stops with the stop state that the thread has at
+  /// the time.
   Expect<std::vector<std::pair<ValVariant, ValType>>>
   invoke(const Runtime::Instance::FunctionInstance *FuncInst,
          Span<const ValVariant> Params, Span<const ValType> ParamTypes,
@@ -271,10 +272,11 @@ public:
          const Runtime::Component::Thread *Task = nullptr,
          uint32_t MaxResults = UINT32_MAX);
 
-  // The executor retains a struct or an array with a host root, which it owns
-  // until a release. Each retention makes one root. A null reference, an i31, a
-  // function, and the box of a host pointer get no root. The callers of the
-  // functions below hold no leaf lock and no lock of the collector.
+  // The executor retains a struct, an array, an exception, or a function with a
+  // host root, which it owns until a release. Each retention makes one root. A
+  // null reference, an i31, and the box of a host pointer get no root. The
+  // callers of the functions below hold no leaf lock and no lock of the
+  // collector.
 
   /// End one root of this executor on the object of `Ref`. Returns false and
   /// does nothing if there is none, so a second release or a value that this
