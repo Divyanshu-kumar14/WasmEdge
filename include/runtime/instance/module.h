@@ -973,17 +973,23 @@ protected:
   };
   using BeforeModuleDestroyCallback = void(const LinkedStoreKey &Key,
                                            const ModuleInstance *Mod);
-  void linkStore(StoreManager *Store, std::string_view Name,
-                 BeforeModuleDestroyCallback Callback) {
-    // Link to the store during registration.
-    std::unique_lock Lock(Mutex);
+  /// Link to the store during registration. Fails with ModuleReleased, and adds
+  /// no link, after the release of this instance started.
+  Expect<void> linkStore(StoreManager *Store, std::string_view Name,
+                         BeforeModuleDestroyCallback Callback) {
+    std::unique_lock Lock(LinkMutex);
+    const auto *Node = NodeOwner.getNode();
+    if (unlikely(Node != nullptr && Node->Word.load().Closing)) {
+      return Unexpect(ErrCode::Value::ModuleReleased);
+    }
     LinkedStore.insert_or_assign(LinkedStoreKey{Store, std::string(Name)},
                                  Callback);
+    return {};
   }
 
   void unlinkStore(StoreManager *Store, std::string_view Name) noexcept {
     // Unlink a specific (Store, Name) entry without an allocation.
-    std::unique_lock Lock(Mutex);
+    std::unique_lock Lock(LinkMutex);
     const auto Iter = LinkedStore.find(LinkedStoreLess::View{Store, Name});
     if (Iter != LinkedStore.end()) {
       LinkedStore.erase(Iter);
@@ -993,8 +999,13 @@ protected:
   void unlinkAllStores() noexcept {
     // The callback takes the lock of the store, so it runs without the mutex.
     // A temporary container can allocate, even an empty one.
+    auto *const Node = NodeOwner.getNode();
     while (true) {
-      std::unique_lock Lock(Mutex);
+      std::unique_lock Lock(LinkMutex);
+      // No link is added from here on, so each one left can only leave the map.
+      if (Node != nullptr) {
+        Node->Word.setClosing();
+      }
       if (LinkedStore.empty()) {
         return;
       }
@@ -1121,6 +1132,9 @@ protected:
   std::map<LinkedStoreKey, std::function<BeforeModuleDestroyCallback>,
            LinkedStoreLess>
       LinkedStore;
+  /// Guards `LinkedStore` only. A thread can take it under the lock of a store,
+  /// and never while it holds `Mutex`.
+  mutable std::mutex LinkMutex;
 
   /// External data and its finalizer function pointer.
   void *HostData;

@@ -7,6 +7,7 @@ wasmedge_add_executable(wasmedgeRuntimeTests
   ReferenceTest.cpp
   RefHeapTest.cpp
   RefLifetimeTest.cpp
+  StoreManagerTest.cpp
   TableInstanceTest.cpp
   TypeTableTest.cpp
 )

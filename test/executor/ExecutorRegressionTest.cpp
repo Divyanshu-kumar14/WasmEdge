@@ -373,13 +373,11 @@ TEST(ExecutorRegressionTest, ImportsPinProviderOnce) {
 
 TEST(ExecutorRegressionTest, ReleasedProviderIsRefused) {
   // Test imports from a provider that its owner terminated while a holder keeps
-  // it, after another store took it. Each instantiation fails with
-  // ModuleReleased, adds no pin, and leaves no module. The release of the
-  // holder then deletes the provider once.
+  // it. A second store refuses it, so no import finds it and the provider gets
+  // no pin. The release of the holder then deletes the provider once.
   //
-  //   1.  The provider has a plain name.
-  //   2.  The provider has the name of an official plugin, which gets no
-  //       stand-in.
+  //   1.  With a plain name, the instantiation fails with UnknownImport.
+  //   2.  With the name of an official plugin, a stand-in serves the import.
   //
   // (module
   //   (import "p" "f" (func)))
@@ -407,41 +405,50 @@ TEST(ExecutorRegressionTest, ReleasedProviderIsRefused) {
   Provider->terminate();
   ASSERT_EQ(Ends, 0U);
   EXPECT_EQ(First.getModuleListSize(), 0U);
-  ASSERT_TRUE(Second.registerModule(Provider, "p"));
-  ASSERT_TRUE(Second.registerModule(Provider, "wasmedge_zlib"));
+  for (const auto Name : {"p"sv, "wasmedge_zlib"sv}) {
+    auto Res = Second.registerModule(Provider, Name);
+    ASSERT_FALSE(Res);
+    EXPECT_EQ(Res.error(), ErrCode::Value::ModuleReleased);
+  }
+  EXPECT_EQ(Second.getModuleListSize(), 0U);
 
   const auto &Modules = Runtime::RefHeap::getGlobal()
                             ->getController()
                             ->getAllocator()
                             .getModules();
   const uint64_t Nodes = Modules.getNodeCount();
-  auto ExpectRefused = [&](Span<const Byte> Wasm) {
-    auto Mod = Loader.parseModule(Wasm);
+  // 1. With a plain name, the instantiation fails with UnknownImport.
+  {
+    auto Mod = Loader.parseModule(PlainWasm);
     ASSERT_TRUE(Mod);
     ASSERT_TRUE(Validator.validate(**Mod));
     auto Res = Executor.registerModule(Second, **Mod, "user");
     ASSERT_FALSE(Res);
-    EXPECT_EQ(Res.error(), ErrCode::Value::ModuleReleased);
+    EXPECT_EQ(Res.error(), ErrCode::Value::UnknownImport);
     EXPECT_EQ(Provider->getNode()->Word.load().ImportPins, 1U);
-    EXPECT_EQ(Second.getModuleListSize(), 2U);
+    EXPECT_EQ(Second.getModuleListSize(), 0U);
     EXPECT_EQ(Modules.getNodeCount(), Nodes);
-  };
-  // 1. The provider has a plain name.
-  ExpectRefused(PlainWasm);
-  // 2. The provider has the name of an official plugin.
-  ExpectRefused(PluginWasm);
+  }
+  // 2. With the name of an official plugin, a stand-in serves the import.
+  {
+    auto Mod = Loader.parseModule(PluginWasm);
+    ASSERT_TRUE(Mod);
+    ASSERT_TRUE(Validator.validate(**Mod));
+    auto Res = Executor.registerModule(Second, **Mod, "user");
+    ASSERT_TRUE(Res);
+    EXPECT_EQ(Provider->getNode()->Word.load().ImportPins, 1U);
+  }
 
   EXPECT_EQ(Ends, 0U);
   Provider->releaseHolder();
   EXPECT_EQ(Ends, 1U);
-  EXPECT_EQ(Second.getModuleListSize(), 0U);
 }
 
 TEST(ExecutorRegressionTest, FailedImportReleasesPins) {
   // Test a module that imports from a live provider first, and then from a
-  // released one that a holder keeps.
+  // released one that a holder keeps, which left the store.
   //
-  //   1.  The instantiation fails with ModuleReleased.
+  //   1.  The instantiation fails with UnknownImport.
   //   2.  The pin count of the live provider is as before.
   //
   // (module
@@ -463,18 +470,18 @@ TEST(ExecutorRegressionTest, FailedImportReleasesPins) {
   ASSERT_TRUE(Owner->addHostFunc("f", std::make_unique<Nop>()));
   ASSERT_TRUE(Owner->addHolder());
   auto *const Released = Owner.release();
-  Released->terminate();
   ASSERT_TRUE(Store.registerModule(Released));
+  Released->terminate();
   auto Mod = Loader.parseModule(Wasm);
   ASSERT_TRUE(Mod);
   ASSERT_TRUE(Validator.validate(**Mod));
 
-  // 1. The instantiation fails with ModuleReleased.
+  // 1. The instantiation fails with UnknownImport.
   const auto &Word = Live.getNode()->Word;
   const uint32_t Pins = Word.load().ImportPins;
   auto Res = Executor.instantiateModule(Store, **Mod);
   ASSERT_FALSE(Res);
-  EXPECT_EQ(Res.error(), ErrCode::Value::ModuleReleased);
+  EXPECT_EQ(Res.error(), ErrCode::Value::UnknownImport);
   // 2. The pin count of the live provider is as before.
   EXPECT_EQ(Word.load().ImportPins, Pins);
 

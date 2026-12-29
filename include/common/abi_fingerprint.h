@@ -173,7 +173,7 @@ struct LayoutDigest {
         offsetof(T, ExpTables), offsetof(T, ExpMems), offsetof(T, ExpTags),
         offsetof(T, ExpGlobals), offsetof(T, StartFunc),
         offsetof(T, WASIModInst), offsetof(T, FileSys),
-        offsetof(T, LinkedStore), offsetof(T, HostData),
+        offsetof(T, LinkedStore), offsetof(T, LinkMutex), offsetof(T, HostData),
         offsetof(T, HostDataFinalizer), offsetof(T, InstantiateFinalized),
         offsetof(T, HostAddError));
     WASMEDGE_LAYOUT(Runtime::Instance::ModuleInstance::ModuleContext,

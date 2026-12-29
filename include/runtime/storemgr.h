@@ -91,8 +91,9 @@ public:
   }
 
   /// Register a module instance in this store under the given alias name. Fails
-  /// with RuntimeInitFailed if the instance has no node, and with
-  /// ModuleNameConflict if the name is taken.
+  /// with RuntimeInitFailed if the instance has no node, with
+  /// ModuleNameConflict if the name is taken, and with ModuleReleased after the
+  /// release of the instance started.
   Expect<void> registerModule(const Instance::ModuleInstance *ModInst,
                               std::string_view Name) {
     if (unlikely(ModInst->getNode() == nullptr)) {
@@ -107,15 +108,16 @@ public:
     decltype(NamedMod) Entry;
     Entry.emplace(std::string(Name), ModInst);
     // Link the module instance to this store manager.
-    (const_cast<Instance::ModuleInstance *>(ModInst))
-        ->linkStore(this, Name,
-                    [](const Instance::ModuleInstance::LinkedStoreKey &Key,
-                       const Instance::ModuleInstance *) {
-                      // The unlink callback: erase the alias name from the
-                      // store.
-                      std::unique_lock CallbackLock(Key.first->Mutex);
-                      (Key.first->NamedMod).erase(Key.second);
-                    });
+    EXPECTED_TRY(
+        (const_cast<Instance::ModuleInstance *>(ModInst))
+            ->linkStore(this, Name,
+                        [](const Instance::ModuleInstance::LinkedStoreKey &Key,
+                           const Instance::ModuleInstance *) {
+                          // The unlink callback: erase the alias name from the
+                          // store.
+                          std::unique_lock CallbackLock(Key.first->Mutex);
+                          (Key.first->NamedMod).erase(Key.second);
+                        }));
     NamedMod.merge(Entry);
     return {};
   }

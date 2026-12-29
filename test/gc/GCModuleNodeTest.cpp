@@ -234,6 +234,7 @@ TEST(GCModuleNodeTest, WordReleasesOwner) {
   //   2.  A second release is repeated.
   //   3.  A pin of either kind makes the release pending.
   //   4.  An escaped module is pending with no pin.
+  //   5.  `setClosing` sets only the closing flag, which stays set.
 
   // 1. With no pin, the owner deletes now. 2. A second release is repeated.
   {
@@ -271,6 +272,20 @@ TEST(GCModuleNodeTest, WordReleasesOwner) {
     EXPECT_FALSE(S.Owner);
     EXPECT_TRUE(S.Escaped);
     EXPECT_TRUE(S.Pending);
+  }
+
+  // 5. `setClosing` sets only the closing flag, which stays set.
+  {
+    GC::LifetimeWord<> Word;
+    EXPECT_TRUE(Word.tryAdd(PinKind::Import));
+    EXPECT_TRUE(Word.tryAdd(PinKind::Async));
+    Word.setEscaped();
+    auto Expected = Word.load();
+    Expected.Closing = true;
+    Word.setClosing();
+    expectSame(Word.load(), Expected);
+    Word.setClosing();
+    expectSame(Word.load(), Expected);
   }
 }
 

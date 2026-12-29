@@ -129,6 +129,11 @@ public:
     Word.fetch_or(kEscaped, std::memory_order_seq_cst);
   }
 
+  /// Sets the closing flag. It stays set.
+  void setClosing() noexcept {
+    Word.fetch_or(kClosing, std::memory_order_seq_cst);
+  }
+
 private:
   static constexpr uint64_t kOwner = UINT64_C(1) << (2 * PinBits);
   static constexpr uint64_t kEscaped = kOwner << 1;
