@@ -1082,8 +1082,8 @@ protected:
     }
     auto *Header = RefHeap::getGlobal()->getHeader(Func.getHeapOffset());
     assuming(Header != nullptr);
-    // The escape check sets the flag and then loads the index again. So it sees
-    // the index, or the load here sees the flag.
+    // The escape check sets the flag, or finds it set, and then loads the index
+    // again. So it sees the index, or the load here sees the flag.
     Header->GrayNext.store(Node->Index, std::memory_order_seq_cst);
     if ((Header->State.load(std::memory_order_seq_cst) &
          RefHeap::kHandedOutFlag) != 0) {

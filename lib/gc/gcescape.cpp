@@ -17,6 +17,12 @@ namespace WasmEdge::Runtime::Detail {
 
 void markEscapedObject(uint64_t Off,
                        const Instance::ModuleInstance *Target) noexcept {
+  // The offset gives the kind, because a free of a stale slot can write the
+  // kind in the header at the same time. An extern box names no module.
+  const auto Kind = RefHeap::getObjectKind(Off).value_or(HeapKind::Free);
+  if (Kind != HeapKind::Function && Kind != HeapKind::Exception) {
+    return;
+  }
   auto *Heap = RefHeap::getGlobal();
   assuming(Heap != nullptr);
   auto *Header = Heap->getHeader(Off);
@@ -25,16 +31,19 @@ void markEscapedObject(uint64_t Off,
   }
 
   uint32_t Index = 0;
-  // The offset gives the kind, because a free of a stale slot can write the
-  // kind in the header at the same time.
-  switch (RefHeap::getObjectKind(Off).value_or(HeapKind::Free)) {
+  switch (Kind) {
   case HeapKind::Function: {
     Index = Header->GrayNext.load(std::memory_order_seq_cst);
     if (Index == 0) {
       // An adoption stores the index and then loads the state word. So it sees
-      // the flag, or the second load here sees the index.
-      Header->State.fetch_or(RefHeap::kHandedOutFlag,
-                             std::memory_order_seq_cst);
+      // the flag, or the second load here sees the index. This also holds if
+      // an earlier check set the flag. A canonical function never gets an
+      // index, so only its first check writes the slot.
+      if ((Header->State.load(std::memory_order_seq_cst) &
+           RefHeap::kHandedOutFlag) == 0) {
+        Header->State.fetch_or(RefHeap::kHandedOutFlag,
+                               std::memory_order_seq_cst);
+      }
       Index = Header->GrayNext.load(std::memory_order_seq_cst);
       break;
     }
