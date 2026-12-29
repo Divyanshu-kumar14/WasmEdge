@@ -830,10 +830,10 @@ ModuleInstance::newException(TagInstance *Tag, Span<const ValVariant> Payload) {
     return Unexpect(ErrCode::Value::RefHeapFull);
   }
   if (!Values.empty()) {
-    const auto Types = Tag->getTagType().getAssocValTypes();
-    assuming(Types.size() == Values.size());
+    const auto ParamTypes = Tag->getTagType().getAssocValTypes();
+    assuming(ParamTypes.size() == Values.size());
     for (size_t I = 0; I < Values.size(); ++I) {
-      if (Types[I].isRefType()) {
+      if (ParamTypes[I].isRefType()) {
         markEscaped(Values[I].get<RefVariant>(), nullptr);
       }
     }
