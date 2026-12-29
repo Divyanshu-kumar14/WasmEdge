@@ -341,6 +341,9 @@ namespace WasmEdge::Subprocess {
 /// Run the part `Body` of a test, which leaves modules pending. No collection
 /// frees them yet, so they are a leak. The body runs in a child that ends with
 /// no leak check. Windows has no such check, so there it runs in this process.
+///
+/// The child ends with `_exit`, which also skips the coverage data. So the body
+/// does not count in the coverage job until module collections run.
 template <typename Fn> void runWithPendingModules(Fn &&Body) {
 #if WASMEDGE_OS_WINDOWS
   Body();

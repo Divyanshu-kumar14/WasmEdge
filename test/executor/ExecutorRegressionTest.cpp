@@ -40,6 +40,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <gtest/gtest.h>
 #include <initializer_list>
 #include <memory>
@@ -138,6 +139,14 @@ public:
 private:
   BodyT Body;
 };
+
+// Owner of a module that can have a pending importer at its end.
+struct Terminate {
+  void operator()(Runtime::Instance::ModuleInstance *Mod) const noexcept {
+    Mod->terminate();
+  }
+};
+using ModulePtr = std::unique_ptr<Runtime::Instance::ModuleInstance, Terminate>;
 
 // Module that has a tag "t" and can make exceptions.
 class TagModule : public Runtime::Instance::ModuleInstance {
@@ -3346,6 +3355,246 @@ TEST(ExecutorRegressionTest, HostResultEscapes) {
     }
     EXPECT_EQ(EscapeTest::isEscaped(**Inst), C.Escaped);
   }
+}
+
+TEST(ExecutorRegressionTest, ReleasedModuleStaysCallable) {
+  // Test a function of module A that module B calls after the release of A. A
+  // stays pending. In each case the reference goes to B in another way.
+  //
+  //   1.  A stores it in a table of B.
+  //   2.  A stores it in a struct that B holds.
+  //   3.  A stores it in a global of B.
+  //   4.  The host passes it as an argument of invoke.
+  //   5.  The host passes it as an argument of asyncInvoke.
+  //   6.  A host function returns it to B.
+  //
+  // In cases 4 to 6, the release comes while B runs.
+  // (module
+  //   (type $f (func (result i32)))
+  //   (type $s (struct (field funcref)))
+  //   (import "h" "give" (func $give (result funcref)))
+  //   (import "h" "release" (func $release))
+  //   (table (export "t") 1 funcref)
+  //   (global $g (export "g") (mut funcref) (ref.null func))
+  //   (global $s (export "s") (mut anyref) (ref.null none))
+  //   (func $call (param funcref) (result i32)
+  //     (call_ref $f (ref.cast (ref $f) (local.get 0))))
+  //   (func (export "table") (result i32)
+  //     (call_indirect (type $f) (i32.const 0)))
+  //   (func (export "struct") (result i32)
+  //     (call $call
+  //       (struct.get $s 0 (ref.cast (ref $s) (global.get $s)))))
+  //   (func (export "global") (result i32)
+  //     (call $call (global.get $g)))
+  //   (func (export "argument") (param funcref) (result i32)
+  //     (call $release)
+  //     (call $call (local.get 0)))
+  //   (func (export "result") (result i32) (local funcref)
+  //     (local.set 0 (call $give))
+  //     (call $release)
+  //     (call $call (local.get 0))))
+  const std::array<WasmEdge::Byte, 210> CallerWasm{
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x15, 0x05, 0x60,
+      0x00, 0x01, 0x7f, 0x5f, 0x01, 0x70, 0x00, 0x60, 0x00, 0x01, 0x70, 0x60,
+      0x00, 0x00, 0x60, 0x01, 0x70, 0x01, 0x7f, 0x02, 0x16, 0x02, 0x01, 0x68,
+      0x04, 0x67, 0x69, 0x76, 0x65, 0x00, 0x02, 0x01, 0x68, 0x07, 0x72, 0x65,
+      0x6c, 0x65, 0x61, 0x73, 0x65, 0x00, 0x03, 0x03, 0x07, 0x06, 0x04, 0x00,
+      0x00, 0x00, 0x04, 0x00, 0x04, 0x04, 0x01, 0x70, 0x00, 0x01, 0x06, 0x0b,
+      0x02, 0x70, 0x01, 0xd0, 0x70, 0x0b, 0x6e, 0x01, 0xd0, 0x71, 0x0b, 0x07,
+      0x3b, 0x08, 0x01, 0x74, 0x01, 0x00, 0x01, 0x67, 0x03, 0x00, 0x01, 0x73,
+      0x03, 0x01, 0x05, 0x74, 0x61, 0x62, 0x6c, 0x65, 0x00, 0x03, 0x06, 0x73,
+      0x74, 0x72, 0x75, 0x63, 0x74, 0x00, 0x04, 0x06, 0x67, 0x6c, 0x6f, 0x62,
+      0x61, 0x6c, 0x00, 0x05, 0x08, 0x61, 0x72, 0x67, 0x75, 0x6d, 0x65, 0x6e,
+      0x74, 0x00, 0x06, 0x06, 0x72, 0x65, 0x73, 0x75, 0x6c, 0x74, 0x00, 0x07,
+      0x0a, 0x40, 0x06, 0x09, 0x00, 0x20, 0x00, 0xfb, 0x16, 0x00, 0x14, 0x00,
+      0x0b, 0x07, 0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b, 0x0d, 0x00, 0x23,
+      0x01, 0xfb, 0x16, 0x01, 0xfb, 0x02, 0x01, 0x00, 0x10, 0x02, 0x0b, 0x06,
+      0x00, 0x23, 0x00, 0x10, 0x02, 0x0b, 0x08, 0x00, 0x10, 0x01, 0x20, 0x00,
+      0x10, 0x02, 0x0b, 0x0e, 0x01, 0x01, 0x70, 0x10, 0x00, 0x21, 0x00, 0x10,
+      0x01, 0x20, 0x00, 0x10, 0x02, 0x0b};
+  // (module
+  //   (type $s (struct (field funcref)))
+  //   (import "b" "t" (table 1 funcref))
+  //   (import "b" "g" (global $g (mut funcref)))
+  //   (import "b" "s" (global $s (mut anyref)))
+  //   (global $v (mut i32) (i32.const 42))
+  //   (func $f (export "f") (result i32) (global.get $v))
+  //   (func (export "table")
+  //     (table.set 0 (i32.const 0) (ref.func $f)))
+  //   (func (export "struct")
+  //     (global.set $s (struct.new $s (ref.func $f))))
+  //   (func (export "global")
+  //     (global.set $g (ref.func $f))))
+  const std::array<WasmEdge::Byte, 129> ReleasedWasm{
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0c, 0x03, 0x5f,
+      0x01, 0x70, 0x00, 0x60, 0x00, 0x01, 0x7f, 0x60, 0x00, 0x00, 0x02, 0x17,
+      0x03, 0x01, 0x62, 0x01, 0x74, 0x01, 0x70, 0x00, 0x01, 0x01, 0x62, 0x01,
+      0x67, 0x03, 0x70, 0x01, 0x01, 0x62, 0x01, 0x73, 0x03, 0x6e, 0x01, 0x03,
+      0x05, 0x04, 0x01, 0x02, 0x02, 0x02, 0x06, 0x06, 0x01, 0x7f, 0x01, 0x41,
+      0x2a, 0x0b, 0x07, 0x1f, 0x04, 0x01, 0x66, 0x00, 0x00, 0x05, 0x74, 0x61,
+      0x62, 0x6c, 0x65, 0x00, 0x01, 0x06, 0x73, 0x74, 0x72, 0x75, 0x63, 0x74,
+      0x00, 0x02, 0x06, 0x67, 0x6c, 0x6f, 0x62, 0x61, 0x6c, 0x00, 0x03, 0x0a,
+      0x20, 0x04, 0x04, 0x00, 0x23, 0x02, 0x0b, 0x08, 0x00, 0x41, 0x00, 0xd2,
+      0x00, 0x26, 0x00, 0x0b, 0x09, 0x00, 0xd2, 0x00, 0xfb, 0x00, 0x00, 0x24,
+      0x01, 0x0b, 0x06, 0x00, 0xd2, 0x00, 0x24, 0x00, 0x0b};
+  using Runtime::Instance::ModuleInstance;
+  struct Case {
+    const char *Name;
+    const char *Export;
+    bool FromHost;
+    bool Async;
+  };
+  constexpr std::array<Case, 6> Cases{
+      {{"table", "table", false, false},
+       {"struct", "struct", false, false},
+       {"global", "global", false, false},
+       {"invoke argument", "argument", true, false},
+       {"asyncInvoke argument", "argument", true, true},
+       {"host function result", "result", true, false}}};
+  const ValType FuncType(TypeCode::FuncRef);
+  for (const auto &C : Cases) {
+    SCOPED_TRACE(C.Name);
+    Subprocess::runWithPendingModules([&] {
+      const Configure Conf;
+      Loader::Loader Load(Conf);
+      Validator::Validator Valid(Conf);
+      const auto CallerMod = Load.parseModule(CallerWasm);
+      const auto ReleasedMod = Load.parseModule(ReleasedWasm);
+      ASSERT_TRUE(CallerMod);
+      ASSERT_TRUE(ReleasedMod);
+      ASSERT_TRUE(Valid.validate(**CallerMod));
+      ASSERT_TRUE(Valid.validate(**ReleasedMod));
+      const auto &Modules = Runtime::RefHeap::getGlobal()
+                                ->getController()
+                                ->getAllocator()
+                                .getModules();
+      const uint64_t Pending = Modules.getPendingCount();
+
+      Runtime::StoreManager Store;
+      Executor::Executor Exec(Conf);
+      RefVariant Ref;
+      std::function<void()> OnRelease;
+      const ModulePtr Host(new ModuleInstance("h"));
+      ASSERT_TRUE(Host->addHostFunc(
+          "give",
+          std::make_unique<RunBody>(
+              std::vector<ValType>{}, std::vector{FuncType},
+              [&Ref](const auto &, auto, auto Rets) { Rets[0] = Ref; })));
+      ASSERT_TRUE(Host->addHostFunc(
+          "release",
+          std::make_unique<RunBody>(
+              std::vector<ValType>{}, std::vector<ValType>{},
+              [&OnRelease](const auto &, auto, auto) { OnRelease(); })));
+      ASSERT_TRUE(Exec.registerModule(Store, *Host));
+      auto CallerInst = Exec.registerModule(Store, **CallerMod, "b");
+      ASSERT_TRUE(CallerInst);
+      const ModulePtr B(CallerInst->release());
+      auto ReleasedInst = Exec.instantiateModule(Store, **ReleasedMod);
+      ASSERT_TRUE(ReleasedInst);
+      ModulePtr A(ReleasedInst->release());
+      ASSERT_FALSE(EscapeTest::isEscaped(*A));
+
+      const auto *const Call = B->findFuncExports(C.Export);
+      ASSERT_NE(Call, nullptr);
+      const auto Expect42 = [](const auto &Res) {
+        ASSERT_TRUE(Res);
+        EXPECT_EQ((*Res)[0].first.template get<uint32_t>(), 42U);
+      };
+      if (!C.FromHost) {
+        ASSERT_TRUE(Exec.invoke(A->findFuncExports(C.Export), {}, {}));
+        A.reset();
+        Expect42(Exec.invoke(Call, {}, {}));
+      } else {
+        Ref = RefVariant::makeFunc(A->findFuncExports("f"));
+        const ValVariant Arg = Ref;
+        const size_t Count = Call->getFuncType().getParamTypes().size();
+        const Span<const ValVariant> Args(&Arg, Count);
+        const Span<const ValType> Types(&FuncType, Count);
+        if (C.Async) {
+          std::promise<void> Released;
+          OnRelease = [&Released] { Released.get_future().wait(); };
+          const auto Async = Exec.asyncInvoke(Call, Args, Types);
+          A.reset();
+          Released.set_value();
+          Expect42(Async.get());
+        } else {
+          OnRelease = [&A] { A.reset(); };
+          Expect42(Exec.invoke(Call, Args, Types));
+        }
+      }
+      EXPECT_EQ(A, nullptr);
+      EXPECT_EQ(Modules.getPendingCount(), Pending + 1);
+    });
+  }
+}
+
+TEST(ExecutorRegressionTest, UnescapedModuleEnds) {
+  // Test that a module ends at its release if no reference to it left it.
+  //
+  //   1.  It calls an import.
+  //   2.  It throws an exception and catches it with its reference.
+  //   3.  It stores its function in its own table and calls it.
+  // (module
+  //   (type $f (func (result i32)))
+  //   (import "h" "nop" (func $nop))
+  //   (tag $t (param i32))
+  //   (table $own 1 funcref)
+  //   (func $f (type $f) (i32.const 7))
+  //   (elem declare func $f)
+  //   (func (export "import") (call $nop))
+  //   (func (export "exception") (result i32) (local exnref)
+  //     (block $h (result i32 exnref)
+  //       (try_table (catch_ref $t $h)
+  //         (throw $t (i32.const 7)))
+  //       (unreachable))
+  //     (local.set 0))
+  //   (func (export "table") (result i32)
+  //     (table.set $own (i32.const 0) (ref.func $f))
+  //     (call_indirect $own (type $f) (i32.const 0))))
+  const std::array<WasmEdge::Byte, 144> Wasm{
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x11, 0x04, 0x60,
+      0x00, 0x01, 0x7f, 0x60, 0x00, 0x00, 0x60, 0x01, 0x7f, 0x00, 0x60, 0x00,
+      0x02, 0x7f, 0x69, 0x02, 0x09, 0x01, 0x01, 0x68, 0x03, 0x6e, 0x6f, 0x70,
+      0x00, 0x01, 0x03, 0x05, 0x04, 0x00, 0x01, 0x00, 0x00, 0x04, 0x04, 0x01,
+      0x70, 0x00, 0x01, 0x0d, 0x03, 0x01, 0x00, 0x02, 0x07, 0x1e, 0x03, 0x06,
+      0x69, 0x6d, 0x70, 0x6f, 0x72, 0x74, 0x00, 0x02, 0x09, 0x65, 0x78, 0x63,
+      0x65, 0x70, 0x74, 0x69, 0x6f, 0x6e, 0x00, 0x03, 0x05, 0x74, 0x61, 0x62,
+      0x6c, 0x65, 0x00, 0x04, 0x09, 0x05, 0x01, 0x03, 0x00, 0x01, 0x01, 0x0a,
+      0x2f, 0x04, 0x04, 0x00, 0x41, 0x07, 0x0b, 0x04, 0x00, 0x10, 0x00, 0x0b,
+      0x15, 0x01, 0x01, 0x69, 0x02, 0x03, 0x1f, 0x40, 0x01, 0x01, 0x00, 0x00,
+      0x41, 0x07, 0x08, 0x00, 0x0b, 0x00, 0x0b, 0x21, 0x00, 0x0b, 0x0d, 0x00,
+      0x41, 0x00, 0xd2, 0x01, 0x26, 0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b};
+  const Configure Conf;
+  const auto Mod = Loader::Loader(Conf).parseModule(Wasm);
+  ASSERT_TRUE(Mod);
+  ASSERT_TRUE(Validator::Validator(Conf).validate(**Mod));
+  Executor::Executor Exec(Conf);
+  Runtime::StoreManager Store;
+  const ModulePtr Host(new Runtime::Instance::ModuleInstance("h"));
+  ASSERT_TRUE(Host->addHostFunc("nop", std::make_unique<Nop>()));
+  ASSERT_TRUE(Exec.registerModule(Store, *Host));
+  const auto &Modules = Runtime::RefHeap::getGlobal()
+                            ->getController()
+                            ->getAllocator()
+                            .getModules();
+  const uint64_t Pending = Modules.getPendingCount();
+  const uint64_t Nodes = Modules.getNodeCount();
+  auto Inst = Exec.instantiateModule(Store, **Mod);
+  ASSERT_TRUE(Inst);
+  EXPECT_EQ(Modules.getNodeCount(), Nodes + 1);
+
+  // 1. to 3.
+  for (const char *Name : {"import", "exception", "table"}) {
+    SCOPED_TRACE(Name);
+    const auto Res = Exec.invoke((*Inst)->findFuncExports(Name), {}, {});
+    ASSERT_TRUE(Res);
+    if (!Res->empty()) {
+      EXPECT_EQ((*Res)[0].first.get<uint32_t>(), 7U);
+    }
+  }
+  Inst->release()->terminate();
+  EXPECT_EQ(Modules.getPendingCount(), Pending);
+  EXPECT_EQ(Modules.getNodeCount(), Nodes);
 }
 
 TEST(ExecutorRegressionTest, OverlappingCopies) {

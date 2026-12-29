@@ -2469,6 +2469,47 @@ TEST(LLVMRegressionTest, ObjectWritesEscape) {
                      EscapeTest::testObjectWritesEscape);
 }
 
+TEST(LLVMRegressionTest, FailedModuleKeepsCode) {
+  // Test AOT code of a module whose instantiation fails after it wrote a
+  // function in the table of another module. The code runs after the VM and the
+  // AST of the failed module ended.
+  //
+  //   1.  A later segment is out of bounds.
+  //   2.  The start function traps.
+  Configure Conf;
+  Conf.getRuntimeConfigure().setRunMode(RunMode::AOT);
+  const auto Compile = [&Conf](Span<const Byte> Wasm, std::vector<Byte> &Code) {
+    const ScopedTempFile Artifact("AOTFailedModuleTest", ".wasm"sv);
+    const auto Mod = Loader::Loader(Conf).parseModule(Wasm);
+    ASSERT_TRUE(Mod);
+    ASSERT_TRUE(Validator::Validator(Conf).validate(**Mod));
+    auto Data =
+        LLVM::Compiler(Conf).compile(**Mod, LLVM::Compiler::Consumer::CodeGen);
+    ASSERT_TRUE(Data);
+    ASSERT_TRUE(
+        LLVM::CodeGen(Conf).codegen(Wasm, std::move(*Data), Artifact.get()));
+    const auto Loaded = Loader::Loader::loadFile(Artifact.get());
+    ASSERT_TRUE(Loaded);
+    Code = *Loaded;
+  };
+  const auto Test = [&](Span<const Byte> Failing, ErrCode::Value Err) {
+    Subprocess::runWithPendingModules([&] {
+      std::vector<Byte> TableCode;
+      std::vector<Byte> FailingCode;
+      ASSERT_NO_FATAL_FAILURE(Compile(EscapeTest::kTableWasm, TableCode));
+      ASSERT_NO_FATAL_FAILURE(Compile(Failing, FailingCode));
+      EscapeTest::testFailedModuleStaysCallable(Conf, TableCode, FailingCode,
+                                                Err);
+    });
+  };
+
+  // 1. A later segment is out of bounds.
+  Test(EscapeTest::kBadSegmentWasm, ErrCode::Value::TableOutOfBounds);
+
+  // 2. The start function traps.
+  Test(EscapeTest::kBadStartWasm, ErrCode::Value::Unreachable);
+}
+
 TEST(LLVMRegressionTest, MemoryInstruction) {
   // A far out-of-bounds memory64 index escapes the guard page and must trap.
   // (module

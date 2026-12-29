@@ -30,11 +30,13 @@
 #ifdef WASMEDGE_USE_LLVM
 #include "llvm/codegen.h"
 #include "llvm/compiler.h"
+#include "llvm/jit.h"
 #endif
 
 #include "../common/allocfail.h"
 #include "../common/subprocess.h"
 #include "../common/workdir.h"
+#include "../executor/escapehelpers.h"
 
 #include <gtest/gtest.h>
 
@@ -1300,6 +1302,29 @@ TEST(VMTest, SnapshotRoundTrip) {
   }
 }
 
+// (module
+//   (type $f (;0;) (func (result i32)))
+//   (type $s (;1;) (struct (field (ref null $f))))
+//   (type (;2;) (func (result anyref)))
+//   (type (;3;) (func (param anyref)))
+//   (global $g (mut anyref) (ref.null none))
+//   (func $old (export "f") (type $f) (i32.const 1))
+//   (func (export "make") (result anyref)
+//     (struct.new $s (ref.func $old)))
+//   (func (export "keep") (param anyref) (global.set $g (local.get 0)))
+//   (func (export "call") (result i32)
+//     (call_ref $f (struct.get $s 0 (ref.cast (ref $s) (global.get $g))))))
+const std::array<WasmEdge::Byte, 108> StructCallWasm{
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x12, 0x04, 0x60,
+    0x00, 0x01, 0x7f, 0x5f, 0x01, 0x63, 0x00, 0x00, 0x60, 0x00, 0x01, 0x6e,
+    0x60, 0x01, 0x6e, 0x00, 0x03, 0x05, 0x04, 0x00, 0x02, 0x03, 0x00, 0x06,
+    0x06, 0x01, 0x6e, 0x01, 0xd0, 0x71, 0x0b, 0x07, 0x1a, 0x04, 0x01, 0x66,
+    0x00, 0x00, 0x04, 0x6d, 0x61, 0x6b, 0x65, 0x00, 0x01, 0x04, 0x6b, 0x65,
+    0x65, 0x70, 0x00, 0x02, 0x04, 0x63, 0x61, 0x6c, 0x6c, 0x00, 0x03, 0x0a,
+    0x23, 0x04, 0x04, 0x00, 0x41, 0x01, 0x0b, 0x07, 0x00, 0xd2, 0x00, 0xfb,
+    0x00, 0x01, 0x0b, 0x06, 0x00, 0x20, 0x00, 0x24, 0x00, 0x0b, 0x0d, 0x00,
+    0x23, 0x00, 0xfb, 0x16, 0x01, 0xfb, 0x02, 0x01, 0x00, 0x14, 0x00, 0x0b};
+
 TEST(VMTest, StaleFunctionTraps) {
   // Test a struct field with a function of a deleted module. A call of it
   // traps, in the interpreter, in AOT code, and in JIT code.
@@ -1307,28 +1332,6 @@ TEST(VMTest, StaleFunctionTraps) {
   //   1.  While the module is there, the call gives the result.
   //   2.  After a plain delete of the module, which escaped.
   //   3.  After a function of the same type of another module took the slot.
-  // (module
-  //   (type $f (;0;) (func (result i32)))
-  //   (type $s (;1;) (struct (field (ref null $f))))
-  //   (type (;2;) (func (result anyref)))
-  //   (type (;3;) (func (param anyref)))
-  //   (global $g (mut anyref) (ref.null none))
-  //   (func $old (export "f") (type $f) (i32.const 1))
-  //   (func (export "make") (result anyref)
-  //     (struct.new $s (ref.func $old)))
-  //   (func (export "keep") (param anyref) (global.set $g (local.get 0)))
-  //   (func (export "call") (result i32)
-  //     (call_ref $f (struct.get $s 0 (ref.cast (ref $s) (global.get $g))))))
-  const std::array<WasmEdge::Byte, 108> Wasm{
-      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x12, 0x04, 0x60,
-      0x00, 0x01, 0x7f, 0x5f, 0x01, 0x63, 0x00, 0x00, 0x60, 0x00, 0x01, 0x6e,
-      0x60, 0x01, 0x6e, 0x00, 0x03, 0x05, 0x04, 0x00, 0x02, 0x03, 0x00, 0x06,
-      0x06, 0x01, 0x6e, 0x01, 0xd0, 0x71, 0x0b, 0x07, 0x1a, 0x04, 0x01, 0x66,
-      0x00, 0x00, 0x04, 0x6d, 0x61, 0x6b, 0x65, 0x00, 0x01, 0x04, 0x6b, 0x65,
-      0x65, 0x70, 0x00, 0x02, 0x04, 0x63, 0x61, 0x6c, 0x6c, 0x00, 0x03, 0x0a,
-      0x23, 0x04, 0x04, 0x00, 0x41, 0x01, 0x0b, 0x07, 0x00, 0xd2, 0x00, 0xfb,
-      0x00, 0x01, 0x0b, 0x06, 0x00, 0x20, 0x00, 0x24, 0x00, 0x0b, 0x0d, 0x00,
-      0x23, 0x00, 0xfb, 0x16, 0x01, 0xfb, 0x02, 0x01, 0x00, 0x14, 0x00, 0x0b};
   std::vector<RunMode> Modes{RunMode::Interpreter};
 #ifdef WASMEDGE_USE_LLVM
   Modes.push_back(RunMode::AOT);
@@ -1339,7 +1342,7 @@ TEST(VMTest, StaleFunctionTraps) {
     Configure Conf;
     Conf.getRuntimeConfigure().setRunMode(Mode);
     VM::VM TestVM(Conf);
-    std::vector<Byte> Code(Wasm.begin(), Wasm.end());
+    std::vector<Byte> Code(StructCallWasm.begin(), StructCallWasm.end());
 #ifdef WASMEDGE_USE_LLVM
     if (Mode == RunMode::AOT) {
       const ScopedWorkDir Dir("wasmedge-vm-stale-function");
@@ -1373,9 +1376,22 @@ TEST(VMTest, StaleFunctionTraps) {
     auto OldAST = TestVM.getLoader().parseModule(Code);
     ASSERT_TRUE(OldAST);
     ASSERT_TRUE(TestVM.getValidator().validate(**OldAST));
+#ifdef WASMEDGE_USE_LLVM
+    if (Mode == RunMode::JIT) {
+      auto Data =
+          LLVM::Compiler(Conf).compile(**OldAST, LLVM::Compiler::Consumer::JIT);
+      ASSERT_TRUE(Data);
+      auto JITCode = LLVM::JIT(Conf).load(std::move(*Data));
+      ASSERT_TRUE(JITCode);
+      ASSERT_TRUE(
+          TestVM.getLoader().loadExecutable(**OldAST, std::move(*JITCode)));
+    }
+#endif
     auto OldInst = TestVM.getExecutor().registerModule(TestVM.getStoreManager(),
                                                        **OldAST, "old");
     ASSERT_TRUE(OldInst);
+    EXPECT_EQ((*OldInst)->findFuncExports("f")->isCompiledFunction(),
+              Mode != RunMode::Interpreter);
     const uint64_t Old = GetWord("old", "f");
     const auto Struct = TestVM.execute("old", "make");
     ASSERT_TRUE(Struct);
@@ -3415,6 +3431,58 @@ TEST(VMTest, CleanupKeepsPeerRegistrations) {
   EXPECT_EQ((*Named)[0].first.get<uint32_t>(), 7U);
   EXPECT_TRUE(TestVM.unregisterModule("mine"));
   EXPECT_FALSE(TestVM.unregisterModule("own"));
+}
+
+TEST(VMTest, FailedModuleStaysCallable) {
+  // Test a module whose instantiation fails after it wrote a function in the
+  // table of another module. A call through the table works after the VM, the
+  // store, and the AST of the failed module ended. Each case runs in the
+  // interpreter and in JIT code.
+  //
+  //   1.  A later segment is out of bounds.
+  //   2.  The start function traps.
+  std::vector<RunMode> Modes{RunMode::Interpreter};
+#ifdef WASMEDGE_USE_LLVM
+  Modes.push_back(RunMode::JIT);
+#endif
+  for (const auto Mode : Modes) {
+    SCOPED_TRACE(static_cast<uint32_t>(Mode));
+    Configure Conf;
+    Conf.getRuntimeConfigure().setRunMode(Mode);
+
+    // 1. A later segment is out of bounds.
+    Subprocess::runWithPendingModules([&Conf] {
+      EscapeTest::testFailedModuleStaysCallable(
+          Conf, EscapeTest::kTableWasm, EscapeTest::kBadSegmentWasm,
+          ErrCode::Value::TableOutOfBounds);
+    });
+
+    // 2. The start function traps.
+    Subprocess::runWithPendingModules([&Conf] {
+      EscapeTest::testFailedModuleStaysCallable(Conf, EscapeTest::kTableWasm,
+                                                EscapeTest::kBadStartWasm,
+                                                ErrCode::Value::Unreachable);
+    });
+  }
+}
+
+TEST(VMTest, UnregisteredModuleStaysCallable) {
+  // Test a struct field with a function of a module that the VM unregisters.
+  // The module escaped, so a call through the struct still works.
+  Subprocess::runWithPendingModules([] {
+    VM::VM TestVM{Configure()};
+    ASSERT_TRUE(TestVM.registerModule("keeper", StructCallWasm));
+    ASSERT_TRUE(TestVM.registerModule("old", StructCallWasm));
+    const auto Struct = TestVM.execute("old", "make");
+    ASSERT_TRUE(Struct);
+    ASSERT_TRUE(TestVM.execute("keeper", "keep",
+                               std::array<ValVariant, 1>{(*Struct)[0].first},
+                               std::array<ValType, 1>{(*Struct)[0].second}));
+    ASSERT_TRUE(TestVM.unregisterModule("old"));
+    const auto Res = TestVM.execute("keeper", "call");
+    ASSERT_TRUE(Res);
+    EXPECT_EQ((*Res)[0].first.get<uint32_t>(), 1U);
+  });
 }
 
 TEST(VMTest, StructOutlivesModule) {
