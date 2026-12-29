@@ -1305,7 +1305,7 @@ TEST(VMTest, StaleFunctionTraps) {
   // traps, in the interpreter, in AOT code, and in JIT code.
   //
   //   1.  While the module is there, the call gives the result.
-  //   2.  After the delete of the module.
+  //   2.  After a plain delete of the module, which escaped.
   //   3.  After a function of the same type of another module took the slot.
   // (module
   //   (type $f (;0;) (func (result i32)))
@@ -1369,7 +1369,13 @@ TEST(VMTest, StaleFunctionTraps) {
       EXPECT_EQ(Res.error(), ErrCode::Value::AccessNullFunc);
     };
     ASSERT_TRUE(TestVM.registerModule("keeper", Code));
-    ASSERT_TRUE(TestVM.registerModule("old", Code));
+    // The test owns "old", so that it can delete a module that escaped.
+    auto OldAST = TestVM.getLoader().parseModule(Code);
+    ASSERT_TRUE(OldAST);
+    ASSERT_TRUE(TestVM.getValidator().validate(**OldAST));
+    auto OldInst = TestVM.getExecutor().registerModule(TestVM.getStoreManager(),
+                                                       **OldAST, "old");
+    ASSERT_TRUE(OldInst);
     const uint64_t Old = GetWord("old", "f");
     const auto Struct = TestVM.execute("old", "make");
     ASSERT_TRUE(Struct);
@@ -1389,7 +1395,7 @@ TEST(VMTest, StaleFunctionTraps) {
     EXPECT_EQ((*Res)[0].first.get<uint32_t>(), 1U);
 
     // 2.
-    ASSERT_TRUE(TestVM.unregisterModule("old"));
+    OldInst->reset();
     ExpectTrap();
 
     // 3.

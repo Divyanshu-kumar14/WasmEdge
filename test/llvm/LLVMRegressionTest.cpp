@@ -2418,17 +2418,14 @@ TEST(LLVMRegressionTest, ReferenceInstruction) {
   VM.cleanup();
 }
 
-TEST(LLVMRegressionTest, ContainerStoresEscape) {
-  // Test the escape check of the reference stores in compiled code.
-  //
-  //   1.  JIT.
-  //   2.  AOT.
-
+/// Run `Test` on the module of `Wasm`, compiled with JIT and with AOT.
+void testCompiledEscape(Span<const Byte> Wasm,
+                        void (*Test)(const AST::Module &, bool)) {
   // JIT.
   {
-    const auto Mod = compileToJIT(Configure(), EscapeTest::kWasm);
+    const auto Mod = compileToJIT(Configure(), Wasm);
     ASSERT_NE(Mod, nullptr);
-    EscapeTest::testContainerStoresEscape(*Mod, true);
+    Test(*Mod, true);
   }
 
   // AOT.
@@ -2440,19 +2437,36 @@ TEST(LLVMRegressionTest, ContainerStoresEscape) {
     Conf.getRuntimeConfigure().setRunMode(RunMode::AOT);
     Loader::Loader Loader(Conf, &Executor::Executor::Intrinsics);
     Validator::Validator Validator(Conf);
-    auto Source = Loader.parseModule(EscapeTest::kWasm);
+    auto Source = Loader.parseModule(Wasm);
     ASSERT_TRUE(Source);
     ASSERT_TRUE(Validator.validate(**Source));
     auto Data = LLVM::Compiler(Conf).compile(**Source,
                                              LLVM::Compiler::Consumer::CodeGen);
     ASSERT_TRUE(Data);
-    ASSERT_TRUE(LLVM::CodeGen(Conf).codegen(EscapeTest::kWasm, std::move(*Data),
-                                            Artifact.get()));
+    ASSERT_TRUE(
+        LLVM::CodeGen(Conf).codegen(Wasm, std::move(*Data), Artifact.get()));
     auto Mod = Loader.parseModule(Artifact.get());
     ASSERT_TRUE(Mod);
     ASSERT_TRUE(Validator.validate(**Mod));
-    EscapeTest::testContainerStoresEscape(**Mod, true);
+    Test(**Mod, true);
   }
+}
+
+TEST(LLVMRegressionTest, ContainerStoresEscape) {
+  // Test the escape check of the reference stores in compiled code.
+  //
+  //   1.  JIT.
+  //   2.  AOT.
+  testCompiledEscape(EscapeTest::kWasm, EscapeTest::testContainerStoresEscape);
+}
+
+TEST(LLVMRegressionTest, ObjectWritesEscape) {
+  // Test the escape check of object writes and exceptions in compiled code.
+  //
+  //   1.  JIT.
+  //   2.  AOT.
+  testCompiledEscape(EscapeTest::kObjectWasm,
+                     EscapeTest::testObjectWritesEscape);
 }
 
 TEST(LLVMRegressionTest, MemoryInstruction) {

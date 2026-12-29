@@ -4,6 +4,7 @@
 #include "executor/executor.h"
 
 #include "common/spdlog.h"
+#include "runtime/escape.h"
 #include "system/fault.h"
 #include "system/stacktrace.h"
 
@@ -824,6 +825,15 @@ ModuleInstance::newException(TagInstance *Tag, Span<const ValVariant> Payload) {
     Values.assign(Payload.begin(), Payload.end());
   } catch (const std::bad_alloc &) {
     return Unexpect(ErrCode::Value::RefHeapFull);
+  }
+  if (!Values.empty()) {
+    const auto Types = Tag->getTagType().getAssocValTypes();
+    assuming(Types.size() == Values.size());
+    for (size_t I = 0; I < Values.size(); ++I) {
+      if (Types[I].isRefType()) {
+        markEscaped(Values[I].get<RefVariant>(), nullptr);
+      }
+    }
   }
   std::unique_lock Lock(Mutex);
   if (!reserveMore(OwnedExceptionInsts, 1)) {

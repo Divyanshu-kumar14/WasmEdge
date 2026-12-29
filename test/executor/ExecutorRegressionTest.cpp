@@ -3102,6 +3102,14 @@ TEST(ExecutorRegressionTest, ContainerStoresEscape) {
   EscapeTest::testContainerStoresEscape(**Mod, false);
 }
 
+TEST(ExecutorRegressionTest, ObjectWritesEscape) {
+  const Configure Conf;
+  auto Mod = Loader::Loader(Conf).parseModule(EscapeTest::kObjectWasm);
+  ASSERT_TRUE(Mod);
+  ASSERT_TRUE(Validator::Validator(Conf).validate(**Mod));
+  EscapeTest::testObjectWritesEscape(**Mod, false);
+}
+
 TEST(ExecutorRegressionTest, OverlappingCopies) {
   // Test table.copy and array.copy inside one container of eight i31 values,
   // in each engine. The table copies run through one import of the table, and
