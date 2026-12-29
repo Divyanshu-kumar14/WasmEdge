@@ -4525,6 +4525,160 @@ TEST(APIUnitTest, FunctionInstanceInHeap) {
   WasmEdge_FunctionTypeDelete(FuncType);
 }
 
+TEST(APIUnitTest, HostBoundaryEscapes) {
+  // Test the references that the host passes to the runtime and reads from it.
+  // The owner releases a module after each case. The module stays pending, and
+  // its finalizer does not run, if a reference of its function left it.
+  //
+  //   1.  A function with no module gets the mark as an argument of a call or
+  //       an async call, and from both setters. The module that adopts it later
+  //       escapes. The value alone sets no mark.
+  //   2.  Each getter marks the module of a function that a container of the
+  //       same module holds. The store by the setter does not.
+  WasmEdge::Subprocess::runWithPendingModules([] {
+    const WasmEdge_String Name = WasmEdge_StringWrap("f", 1);
+    const WasmEdge_ValType FuncRef = WasmEdge_ValTypeGenFuncRef();
+    WasmEdge_ExecutorContext *const Exec =
+        WasmEdge_ExecutorCreate(nullptr, nullptr);
+    WasmEdge_FunctionTypeContext *const Nop =
+        WasmEdge_FunctionTypeCreate(nullptr, 0, nullptr, 0);
+    WasmEdge_FunctionTypeContext *const TakeType =
+        WasmEdge_FunctionTypeCreate(&FuncRef, 1, nullptr, 0);
+    const WasmEdge_HostFunc_t Body =
+        [](void *, const WasmEdge_CallingFrameContext *, const WasmEdge_Value *,
+           WasmEdge_Value *) { return WasmEdge_Result_Success; };
+    WasmEdge_FunctionInstanceContext *const Take =
+        WasmEdge_FunctionInstanceCreate(TakeType, Body, nullptr, 0);
+    const auto MakeTable = [&FuncRef] {
+      WasmEdge_LimitContext *const Limit = WasmEdge_LimitCreate(1, false);
+      WasmEdge_TableTypeContext *const Type =
+          WasmEdge_TableTypeCreate(FuncRef, Limit);
+      WasmEdge_TableInstanceContext *const Table =
+          WasmEdge_TableInstanceCreate(Type);
+      WasmEdge_TableTypeDelete(Type);
+      WasmEdge_LimitDelete(Limit);
+      return Table;
+    };
+    const auto MakeGlobal = [&FuncRef] {
+      WasmEdge_GlobalTypeContext *const Type =
+          WasmEdge_GlobalTypeCreate(FuncRef, WasmEdge_Mutability_Var);
+      WasmEdge_GlobalInstanceContext *const Global =
+          WasmEdge_GlobalInstanceCreate(Type,
+                                        WasmEdge_ValueGenFuncRef(nullptr));
+      WasmEdge_GlobalTypeDelete(Type);
+      return Global;
+    };
+    const auto MakeModule = [&Name](uint32_t &Ended) {
+      return WasmEdge_ModuleInstanceCreateWithData(
+          Name, &Ended, [](void *Data) { ++*static_cast<uint32_t *>(Data); });
+    };
+
+    // 1. A function with no module.
+    WasmEdge_TableInstanceContext *const Table = MakeTable();
+    WasmEdge_GlobalInstanceContext *const Global = MakeGlobal();
+    struct Entry {
+      const char *Name;
+      bool Escaped;
+      std::function<void(const WasmEdge_Value &)> Pass;
+    };
+    const std::array<Entry, 5> Entries{
+        {{"value", false, [](const WasmEdge_Value &) {}},
+         {"call", true,
+          [&](const WasmEdge_Value &Val) {
+            EXPECT_TRUE(WasmEdge_ResultOK(
+                WasmEdge_ExecutorInvoke(Exec, Take, &Val, 1, nullptr, 0)));
+          }},
+         {"async call", true,
+          [&](const WasmEdge_Value &Val) {
+            WasmEdge_Async *const Call =
+                WasmEdge_ExecutorAsyncInvoke(Exec, Take, &Val, 1);
+            EXPECT_TRUE(WasmEdge_ResultOK(WasmEdge_AsyncGet(Call, nullptr, 0)));
+            WasmEdge_AsyncDelete(Call);
+          }},
+         {"table setter", true,
+          [&](const WasmEdge_Value &Val) {
+            EXPECT_TRUE(WasmEdge_ResultOK(
+                WasmEdge_TableInstanceSetData(Table, Val, 0)));
+          }},
+         {"global setter", true, [&](const WasmEdge_Value &Val) {
+            EXPECT_TRUE(WasmEdge_ResultOK(
+                WasmEdge_GlobalInstanceSetValue(Global, Val)));
+          }}}};
+    for (const auto &E : Entries) {
+      SCOPED_TRACE(E.Name);
+      WasmEdge_FunctionInstanceContext *const Func =
+          WasmEdge_FunctionInstanceCreate(Nop, Body, nullptr, 0);
+      E.Pass(WasmEdge_ValueGenFuncRef(Func));
+      uint32_t Ended = 0;
+      WasmEdge_ModuleInstanceContext *const Mod = MakeModule(Ended);
+      EXPECT_TRUE(WasmEdge_ResultOK(
+          WasmEdge_ModuleInstanceAddFunction(Mod, Name, Func)));
+      WasmEdge_ModuleInstanceDelete(Mod);
+      EXPECT_EQ(Ended, E.Escaped ? 0U : 1U);
+    }
+
+    // 2. The getters.
+    using Getter = std::function<void(const WasmEdge_TableInstanceContext *,
+                                      const WasmEdge_GlobalInstanceContext *,
+                                      WasmEdge_Value &)>;
+    const std::array<std::pair<const char *, Getter>, 5> Getters{
+        {{"no getter", nullptr},
+         {"table",
+          [](const auto *Tab, const auto *, WasmEdge_Value &Val) {
+            EXPECT_TRUE(
+                WasmEdge_ResultOK(WasmEdge_TableInstanceGetData(Tab, &Val, 0)));
+          }},
+         {"global",
+          [](const auto *, const auto *Glob, WasmEdge_Value &Val) {
+            Val = WasmEdge_GlobalInstanceGetValue(Glob);
+          }},
+         {"retained table",
+          [Exec](const auto *Tab, const auto *, WasmEdge_Value &Val) {
+            EXPECT_TRUE(WasmEdge_ResultOK(
+                WasmEdge_TableInstanceGetDataRetained(Exec, Tab, &Val, 0)));
+          }},
+         {"retained global",
+          [Exec](const auto *, const auto *Glob, WasmEdge_Value &Val) {
+            EXPECT_TRUE(WasmEdge_ResultOK(
+                WasmEdge_GlobalInstanceGetValueRetained(Exec, Glob, &Val)));
+          }}}};
+    for (const auto &[What, Get] : Getters) {
+      SCOPED_TRACE(What);
+      uint32_t Ended = 0;
+      WasmEdge_ModuleInstanceContext *const Mod = MakeModule(Ended);
+      WasmEdge_FunctionInstanceContext *const Func =
+          WasmEdge_FunctionInstanceCreate(Nop, Body, nullptr, 0);
+      WasmEdge_TableInstanceContext *const Tab = MakeTable();
+      WasmEdge_GlobalInstanceContext *const Glob = MakeGlobal();
+      EXPECT_TRUE(WasmEdge_ResultOK(
+          WasmEdge_ModuleInstanceAddFunction(Mod, Name, Func)));
+      EXPECT_TRUE(
+          WasmEdge_ResultOK(WasmEdge_ModuleInstanceAddTable(Mod, Name, Tab)));
+      EXPECT_TRUE(
+          WasmEdge_ResultOK(WasmEdge_ModuleInstanceAddGlobal(Mod, Name, Glob)));
+      const WasmEdge_Value Ref = WasmEdge_ValueGenFuncRef(Func);
+      EXPECT_TRUE(
+          WasmEdge_ResultOK(WasmEdge_TableInstanceSetData(Tab, Ref, 0)));
+      EXPECT_TRUE(
+          WasmEdge_ResultOK(WasmEdge_GlobalInstanceSetValue(Glob, Ref)));
+      if (Get) {
+        WasmEdge_Value Val = WasmEdge_ValueGenI32(0);
+        Get(Tab, Glob, Val);
+        EXPECT_EQ(WasmEdge_ValueGetFuncRef(Val), Func);
+      }
+      WasmEdge_ModuleInstanceDelete(Mod);
+      EXPECT_EQ(Ended, Get ? 0U : 1U);
+    }
+
+    WasmEdge_TableInstanceDelete(Table);
+    WasmEdge_GlobalInstanceDelete(Global);
+    WasmEdge_FunctionInstanceDelete(Take);
+    WasmEdge_FunctionTypeDelete(TakeType);
+    WasmEdge_FunctionTypeDelete(Nop);
+    WasmEdge_ExecutorDelete(Exec);
+  });
+}
+
 TEST(APIUnitTest, ModuleInstanceRecordsMissingFunction) {
   WasmEdge_String Name = WasmEdge_StringCreateByCString("plugin");
   WasmEdge_ModuleInstanceContext *Mod = WasmEdge_ModuleInstanceCreate(Name);

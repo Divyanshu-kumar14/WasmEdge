@@ -8,6 +8,7 @@
 #include "executor/launch.h"
 #include "gc/allocator.h"
 #include "gc/controller.h"
+#include "runtime/escape.h"
 #include "runtime/instance/module.h"
 #include "runtime/matcher.h"
 #include "runtime/refheap.h"
@@ -230,6 +231,13 @@ Executor::invoke(const Runtime::Instance::FunctionInstance *FuncInst,
     Retained.emplace(std::move(Reserved));
   }
 
+  // The host passes the references to the callee.
+  for (uint32_t I = 0; I < PTypes.size(); ++I) {
+    if (PTypes[I].isRefType()) {
+      Runtime::markEscaped(Params[I].get<RefVariant>(), nullptr);
+    }
+  }
+
   // Call runFunction.
   EXPECTED_TRY(runFunction(StackMgr, *FuncInst, Params).map_error([](auto E) {
     // An unwinding component thread is not a failure of the call.
@@ -254,6 +262,7 @@ Executor::invoke(const Runtime::Instance::FunctionInstance *FuncInst,
       // For the reference type cases of the return values, the types should be
       // transformed into abstract heap types due to the opaque of type indices.
       const auto &Ref = Val.get<RefVariant>();
+      Runtime::markEscaped(Ref, nullptr);
       // No safepoint comes between the pop and the root.
       if (Call != nullptr) {
         Call->Results->set(Index, Ref);
@@ -313,7 +322,7 @@ void Executor::releaseAllRefs() noexcept {
 
 namespace {
 /// Return the result of `Load`, which is a value with a reference, and retain
-/// the reference. `Load` runs on a running mutator.
+/// the reference. Its module escapes. `Load` runs on a running mutator.
 template <typename T, typename Fn>
 Expect<T> loadRetained(const void *Producer, Fn &&Load) noexcept {
   EXPECTED_TRY(auto *Heap, Runtime::RefHeap::tryGetGlobal());
@@ -321,8 +330,9 @@ Expect<T> loadRetained(const void *Producer, Fn &&Load) noexcept {
   std::vector<ValVariant> Stack;
   const auto Reg = Heap->getController()->registerStack(Stack);
   EXPECTED_TRY(const T Val, Load());
-  if (const auto Ref = ValVariant(Val).template get<RefVariant>();
-      isObject(Ref)) {
+  const auto Ref = ValVariant(Val).template get<RefVariant>();
+  Runtime::markEscaped(Ref, nullptr);
+  if (isObject(Ref)) {
     Roots.set(0, Ref);
   }
   Roots.commit();
@@ -349,6 +359,7 @@ Expect<void> Executor::retainRefs(Span<const RefVariant> Refs) noexcept {
   EXPECTED_TRY(auto Roots,
                reserveHostRoots(this, static_cast<uint32_t>(Refs.size())));
   for (uint32_t I = 0; I < Refs.size(); ++I) {
+    Runtime::markEscaped(Refs[I], nullptr);
     if (isObject(Refs[I])) {
       Roots.set(I, Refs[I]);
     }

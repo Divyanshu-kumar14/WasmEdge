@@ -11,6 +11,7 @@
 #include "gc/controller.h"
 #include "host/wasi/wasimodule.h"
 #include "plugin/plugin.h"
+#include "runtime/escape.h"
 #include "runtime/refheap.h"
 #include "runtime/sharedstate.h"
 #include "system/winapi.h"
@@ -364,12 +365,16 @@ inline constexpr uint32_t getTakenCount(const WasmEdge_Value *Val,
 }
 
 // Helper function for the value of a getter that retains nothing. The host
-// would not know when an object goes, so it gets a null reference instead.
+// would not know when an object goes, so it gets a null reference instead. The
+// module of any other reference escapes.
 inline WasmEdge_Value genBorrowedValue(const ValVariant &Val,
                                        const ValType &T) noexcept {
-  if (T.isRefType() &&
-      Runtime::RefHeap::isDataOffset(Val.get<RefVariant>().getOffset())) {
-    return genWasmEdge_Value(RefVariant(), T.getNullableRef());
+  if (T.isRefType()) {
+    const auto Ref = Val.get<RefVariant>();
+    if (Runtime::RefHeap::isDataOffset(Ref.getOffset())) {
+      return genWasmEdge_Value(RefVariant(), T.getNullableRef());
+    }
+    Runtime::markEscaped(Ref, nullptr);
   }
   return genWasmEdge_Value(Val, T);
 }

@@ -58,6 +58,7 @@ public:
     if (Index >= Types.size() || !Types[Index].isRefType()) {
       return Unexpect(ErrCode::Value::FuncSigMismatch);
     }
+    markEscaped(Ref, nullptr);
     Roots->set(Index, Ref);
     Written[Index] = true;
     return {};
@@ -68,7 +69,9 @@ public:
   void publish(Span<const ValVariant> Rets) noexcept {
     for (uint32_t I = 0; I < Written.size(); ++I) {
       if (Types[I].isRefType() && !Written[I]) {
-        Roots->set(I, Rets[I].get<RefVariant>());
+        const auto Ref = Rets[I].get<RefVariant>();
+        markEscaped(Ref, nullptr);
+        Roots->set(I, Ref);
       }
     }
   }

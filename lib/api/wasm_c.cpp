@@ -14,6 +14,7 @@
 #include "ast/module.h"
 #include "executor/executor.h"
 #include "loader/loader.h"
+#include "runtime/escape.h"
 #include "runtime/storemgr.h"
 #include "validator/validator.h"
 
@@ -399,6 +400,11 @@ public:
             converted = false;
             break;
           }
+          if (rtypes[i].isRefType()) {
+            // The wrapper of the reference can go before the call ends.
+            WasmEdge::Runtime::markEscaped(ret->get<WasmEdge::RefVariant>(),
+                                           nullptr);
+          }
           Rets[i] = std::move(*ret);
         }
       }
@@ -445,6 +451,11 @@ public:
         auto ret = conv_cppval_to_wasmedge(returns[i], rtypes[i], nullptr);
         if (!ret) {
           return Unexpect(WasmEdge::ErrCode::Value::RefHeapFull);
+        }
+        if (rtypes[i].isRefType()) {
+          // The end of `returns` can release the module of the reference.
+          WasmEdge::Runtime::markEscaped(ret->get<WasmEdge::RefVariant>(),
+                                         nullptr);
         }
         Rets[i] = std::move(*ret);
       }
@@ -3367,8 +3378,12 @@ wasm::own<wasm::GlobalType> wasm::Global::type() const {
 
 wasm::Val wasm::Global::get() const {
   auto *self = static_cast<const wasm_global_t *>(this);
-  return conv_cppval_from_wasmedge(self->store, self->inst->getValue(),
-                                   self->inst->getGlobalType().getValType());
+  const auto &vt = self->inst->getGlobalType().getValType();
+  const auto val = self->inst->getValue();
+  if (vt.isRefType()) {
+    WasmEdge::Runtime::markEscaped(val.get<WasmEdge::RefVariant>(), nullptr);
+  }
+  return conv_cppval_from_wasmedge(self->store, val, vt);
 }
 
 void wasm::Global::set(const wasm::Val &val) {
@@ -3443,6 +3458,7 @@ wasm::own<wasm::Ref> wasm::Table::get(wasm::Table::size_t index) const {
   auto *inst = self->inst;
   if (auto res = inst->loadRef(static_cast<uint32_t>(index));
       res && !(*res).isNull()) {
+    WasmEdge::Runtime::markEscaped(*res, nullptr);
     if (inst->getTableType().getRefType().isFuncRefType()) {
       // Non-owning wrap; the FunctionInstance lives in the table's module.
       return make_funcref(self->store, retrieve_funcinst(*res));
