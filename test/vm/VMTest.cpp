@@ -628,7 +628,8 @@ TEST(VMTest, RegisterModule) {
   //   1.  Register and execute by name.
   //   2.  Register duplicate name fails.
   //   3.  Unregister removes store lookup.
-  //   4.  Unregister unknown name succeeds.
+  //   4.  Unregister unknown name fails.
+  //   5.  Unregister of a built-in host keeps the module until the cleanup.
 
   // Register and execute by name.
   {
@@ -666,11 +667,33 @@ TEST(VMTest, RegisterModule) {
     EXPECT_EQ(Res.error(), ErrCode::Value::WrongInstanceAddress);
   }
 
-  // Unregister unknown name succeeds.
+  // Unregister unknown name fails.
   {
     Configure Conf;
     VM::VM TestVM(Conf);
-    EXPECT_TRUE(TestVM.unregisterModule("no-such-module"));
+    auto Res = TestVM.unregisterModule("no-such-module");
+    ASSERT_FALSE(Res);
+    EXPECT_EQ(Res.error(), ErrCode::Value::WrongVMWorkflow);
+  }
+
+  // Unregister of a built-in host keeps the module until the cleanup.
+  {
+    const std::string_view Name = "wasi_snapshot_preview1";
+    Configure Conf;
+    Conf.addHostRegistration(HostRegistration::Wasi);
+    VM::VM TestVM(Conf);
+    const auto &Store = TestVM.getStoreManager();
+    const auto *WasiMod = TestVM.getImportModule(HostRegistration::Wasi);
+    ASSERT_NE(WasiMod, nullptr);
+    ASSERT_TRUE(TestVM.unregisterModule(Name));
+    EXPECT_EQ(Store.findModule(Name), nullptr);
+    EXPECT_EQ(TestVM.getImportModule(HostRegistration::Wasi), WasiMod);
+    EXPECT_EQ(WasiMod->getModuleName(), Name);
+    EXPECT_FALSE(TestVM.unregisterModule(Name));
+    TestVM.cleanup();
+    EXPECT_NE(Store.findModule(Name), nullptr);
+    EXPECT_EQ(Store.findModule(Name),
+              TestVM.getImportModule(HostRegistration::Wasi));
   }
 }
 
@@ -2678,8 +2701,8 @@ TEST(VMTest, RegistrationWithoutMemory) {
   // Test a registration of a host module when one of its allocations fails, for
   // each of them.
   //
-  //   1.  A failure leaves no entry in the store and no link of the module, and
-  //       freezes no export.
+  //   1.  A failure leaves no entry in the store, no record in the VM, and no
+  //       link of the module, and freezes no export.
   //   2.  The registration without a failure makes all three.
 #if WASMEDGE_TEST_HAS_ALLOC_FAIL
   struct LinkedModule : Runtime::Instance::ModuleInstance {
@@ -2709,6 +2732,7 @@ TEST(VMTest, RegistrationWithoutMemory) {
       ++Failures;
       EXPECT_EQ(Store.getModuleListSize(), Size);
       EXPECT_EQ(Store.findModule(Name), nullptr);
+      EXPECT_FALSE(TestVM.unregisterModule(Name));
       EXPECT_EQ(Host.getLinkNum(), 0U);
       EXPECT_FALSE(Host.isInstantiateFinalized());
       EXPECT_TRUE(Host.addHostFunc("f" + std::to_string(I),
@@ -2721,8 +2745,8 @@ TEST(VMTest, RegistrationWithoutMemory) {
       EXPECT_TRUE(Host.isInstantiateFinalized());
     }
   }
-  // The entry, the link, and their names.
-  EXPECT_GE(Failures, 4U);
+  // The entry and the link, their names, and the name of the record.
+  EXPECT_GE(Failures, 5U);
 #else
   GTEST_SKIP() << "the test binary cannot make an allocation fail";
 #endif
@@ -3128,6 +3152,249 @@ TEST(VMTest, NamedCallReleasesItsPin) {
   EXPECT_FALSE(HostFreed);
   EXPECT_TRUE(TestVM.unregisterModule("m"));
   EXPECT_TRUE(HostFreed);
+}
+
+TEST(VMTest, ExactDeletionInSharedStore) {
+  // Test that a VM unregisters only what it registered. Two VMs share a store.
+  //
+  //   1.  Another party unregistered the module of the first VM, and the second
+  //       VM uses the name now.
+  //   2.  Only the second VM registered the name.
+  //   3.  The first VM registered the name again. The newest one goes first.
+  //   4.  The same with a module of the embedder. No old record stays.
+  //   5.  A module of the embedder with two names.
+  const Configure Conf;
+  Runtime::StoreManager Store;
+  VM::VM First(Conf, Store);
+  VM::VM Second(Conf, Store);
+  // ConstFuncWasm with the result 8.
+  auto OtherWasm = ConstFuncWasm;
+  OtherWasm[32] = 0x08;
+  const auto ExpectNoRecord = [&First](std::string_view Name) {
+    const auto Res = First.unregisterModule(Name);
+    ASSERT_FALSE(Res);
+    EXPECT_EQ(Res.error(), ErrCode::Value::WrongVMWorkflow);
+  };
+  const auto ExpectResult = [&First](std::string_view Name, uint32_t Value) {
+    const auto Res = First.execute(Name, "f");
+    ASSERT_TRUE(Res);
+    EXPECT_EQ((*Res)[0].first.get<uint32_t>(), Value);
+  };
+
+  // 1.
+  ASSERT_TRUE(First.registerModule("n", ConstFuncWasm));
+  ASSERT_TRUE(Store.unregisterModule("n"));
+  ASSERT_TRUE(Second.registerModule("n", OtherWasm));
+  EXPECT_TRUE(First.unregisterModule("n"));
+  ExpectResult("n", 8);
+
+  // 2.
+  ExpectNoRecord("n");
+  ExpectResult("n", 8);
+  EXPECT_TRUE(Second.unregisterModule("n"));
+  EXPECT_EQ(Store.findModule("n"), nullptr);
+
+  // 3.
+  ASSERT_TRUE(First.registerModule("n", ConstFuncWasm));
+  ASSERT_TRUE(Store.unregisterModule("n"));
+  ASSERT_TRUE(First.registerModule("n", OtherWasm));
+  ExpectResult("n", 8);
+  EXPECT_TRUE(First.unregisterModule("n"));
+  EXPECT_EQ(Store.findModule("n"), nullptr);
+  // The VM still owns the first module.
+  EXPECT_TRUE(First.unregisterModule("n"));
+  ExpectNoRecord("n");
+
+  // 4.
+  {
+    const Runtime::Instance::ModuleInstance Host("host");
+    for (int I = 0; I < 3; ++I) {
+      ASSERT_TRUE(First.registerModule("n", Host));
+      ASSERT_TRUE(Store.unregisterModule("n"));
+    }
+    ASSERT_TRUE(First.registerModule("n", Host));
+    EXPECT_TRUE(First.unregisterModule("n"));
+    EXPECT_EQ(Store.findModule("n"), nullptr);
+    ExpectNoRecord("n");
+  }
+
+  // 5.
+  {
+    const Runtime::Instance::ModuleInstance Host("host");
+    ASSERT_TRUE(First.registerModule(Host));
+    ASSERT_TRUE(First.registerModule("alias", Host));
+    EXPECT_TRUE(First.unregisterModule("alias"));
+    EXPECT_EQ(Store.findModule("alias"), nullptr);
+    EXPECT_EQ(Store.findModule("host"), &Host);
+    EXPECT_TRUE(First.unregisterModule("host"));
+    EXPECT_EQ(Store.findModule("host"), nullptr);
+  }
+}
+
+TEST(VMTest, RecordOutlivesEmbedderModule) {
+  // Test the record of a module that the embedder deletes before it unregisters
+  // the name. The VM does not read the module, which only a sanitizer proves.
+  //
+  //   1.  The unregister succeeds, and a second one fails.
+  //   2.  The name can be registered again, before and after the unregister.
+  VM::VM TestVM{Configure()};
+  const auto &Store = TestVM.getStoreManager();
+  const auto Register = [&TestVM] {
+    auto *const Host = new Runtime::Instance::ModuleInstance("host");
+    EXPECT_TRUE(TestVM.registerModule("n", *Host));
+    return Host;
+  };
+
+  // 1.
+  Register()->terminate();
+  EXPECT_EQ(Store.findModule("n"), nullptr);
+  EXPECT_TRUE(TestVM.unregisterModule("n"));
+  const auto Res = TestVM.unregisterModule("n");
+  ASSERT_FALSE(Res);
+  EXPECT_EQ(Res.error(), ErrCode::Value::WrongVMWorkflow);
+
+  // 2.
+  Register()->terminate();
+  auto *const Host = Register();
+  EXPECT_EQ(Store.findModule("n"), Host);
+  EXPECT_TRUE(TestVM.unregisterModule("n"));
+  EXPECT_EQ(Store.findModule("n"), nullptr);
+  Host->terminate();
+  EXPECT_FALSE(TestVM.unregisterModule("n"));
+}
+
+TEST(VMTest, FailedRegistrationLeavesNoRecord) {
+  // Test an unregister after a failed registration of the name.
+  //
+  //   1.  The start function trapped, and there is no earlier record.
+  //   2.  The start function trapped. The unregister acts on the earlier
+  //       record.
+  //   3.  The name was a duplicate. The unregister acts on the first module.
+  // (module
+  //   (func $f unreachable)
+  //   (start $f))
+  const std::array<WasmEdge::Byte, 28> TrapWasm{
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04,
+      0x01, 0x60, 0x00, 0x00, 0x03, 0x02, 0x01, 0x00, 0x08, 0x01,
+      0x00, 0x0a, 0x05, 0x01, 0x03, 0x00, 0x00, 0x0b};
+  VM::VM TestVM{Configure()};
+  auto &Store = TestVM.getStoreManager();
+  const auto ExpectNoRecord = [&TestVM] {
+    const auto Res = TestVM.unregisterModule("n");
+    ASSERT_FALSE(Res);
+    EXPECT_EQ(Res.error(), ErrCode::Value::WrongVMWorkflow);
+  };
+  const auto ExpectTrap = [&] {
+    const auto Res = TestVM.registerModule("n", TrapWasm);
+    ASSERT_FALSE(Res);
+    EXPECT_EQ(Res.error(), ErrCode::Value::Unreachable);
+  };
+
+  // 1.
+  ExpectTrap();
+  ExpectNoRecord();
+
+  // 2.
+  ASSERT_TRUE(TestVM.registerModule("n", ConstFuncWasm));
+  ASSERT_TRUE(Store.unregisterModule("n"));
+  ExpectTrap();
+  EXPECT_TRUE(TestVM.unregisterModule("n"));
+  ExpectNoRecord();
+
+  // 3.
+  const Runtime::Instance::ModuleInstance Host("n");
+  ASSERT_TRUE(TestVM.registerModule("n", ConstFuncWasm));
+  const auto Module = TestVM.getLoader().parseModule(ConstFuncWasm);
+  ASSERT_TRUE(Module);
+  for (const auto &Res :
+       {TestVM.registerModule("n", ConstFuncWasm),
+        TestVM.registerModule("n", **Module), TestVM.registerModule(Host),
+        TestVM.registerModule("n", Host)}) {
+    ASSERT_FALSE(Res);
+    EXPECT_EQ(Res.error(), ErrCode::Value::ModuleNameConflict);
+  }
+  EXPECT_NE(Store.findModule("n"), &Host);
+  EXPECT_TRUE(TestVM.execute("n", "f"));
+  EXPECT_TRUE(TestVM.unregisterModule("n"));
+  EXPECT_EQ(Store.findModule("n"), nullptr);
+  ExpectNoRecord();
+}
+
+TEST(VMTest, CleanupKeepsPeerRegistrations) {
+  // Test a cleanup of a VM while another VM with the same store runs a call.
+  //
+  //   1.  The names of the VM are gone, and its new WASI module is registered.
+  //   2.  The module of the other VM stays, and a new call of it works.
+  //   3.  The held call ends as usual.
+  //   4.  The VM runs a WASI call and calls a newly registered module.
+  // (module
+  //   (import "wasi_snapshot_preview1" "sched_yield" (func (result i32)))
+  //   (func (export "f") (result i32) (call 0)))
+  const std::array<WasmEdge::Byte, 74> YieldWasm{
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01,
+      0x60, 0x00, 0x01, 0x7f, 0x02, 0x26, 0x01, 0x16, 0x77, 0x61, 0x73,
+      0x69, 0x5f, 0x73, 0x6e, 0x61, 0x70, 0x73, 0x68, 0x6f, 0x74, 0x5f,
+      0x70, 0x72, 0x65, 0x76, 0x69, 0x65, 0x77, 0x31, 0x0b, 0x73, 0x63,
+      0x68, 0x65, 0x64, 0x5f, 0x79, 0x69, 0x65, 0x6c, 0x64, 0x00, 0x00,
+      0x03, 0x02, 0x01, 0x00, 0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x01,
+      0x0a, 0x06, 0x01, 0x04, 0x00, 0x10, 0x00, 0x0b};
+  Configure Conf;
+  Conf.addHostRegistration(HostRegistration::Wasi);
+  Event Entered;
+  Event Leave;
+  std::atomic<uint32_t> Runs{0};
+  Runtime::Instance::ModuleInstance Host("host");
+  ASSERT_TRUE(Host.addHostFunc("run", std::make_unique<CallTest>([&] {
+                                 if (++Runs == 1) {
+                                   Entered.set();
+                                   EXPECT_TRUE(Leave.wait());
+                                 }
+                               })));
+  Runtime::Instance::ModuleInstance Own("own");
+  Runtime::StoreManager Store;
+  VM::VM TestVM(Conf, Store);
+  VM::VM Peer(Configure(), Store);
+  ASSERT_TRUE(TestVM.registerModule("mine", ConstFuncWasm));
+  ASSERT_TRUE(TestVM.registerModule(Own));
+  ASSERT_TRUE(Peer.registerModule(Host));
+  ASSERT_TRUE(Peer.registerModule("peer", NamedWasm));
+  const auto *const PeerMod = Store.findModule("peer");
+  const auto Call = [&Peer] {
+    const auto Res = Peer.execute("peer", "f");
+    ASSERT_TRUE(Res);
+    EXPECT_EQ((*Res)[0].first.get<uint32_t>(), 7U);
+  };
+  std::thread Thread(Call);
+  EXPECT_TRUE(Entered.wait());
+  TestVM.cleanup();
+
+  // 1.
+  EXPECT_EQ(Store.findModule("mine"), nullptr);
+  EXPECT_EQ(Store.findModule("own"), nullptr);
+  EXPECT_NE(TestVM.getImportModule(HostRegistration::Wasi), nullptr);
+  EXPECT_EQ(Store.findModule("wasi_snapshot_preview1"),
+            TestVM.getImportModule(HostRegistration::Wasi));
+
+  // 2.
+  EXPECT_EQ(Store.findModule("host"), &Host);
+  EXPECT_EQ(Store.findModule("peer"), PeerMod);
+  Call();
+
+  // 3.
+  Leave.set();
+  Thread.join();
+  EXPECT_EQ(Runs, 2U);
+
+  // 4.
+  const auto Yield = TestVM.runWasmFile(YieldWasm, "f");
+  ASSERT_TRUE(Yield);
+  EXPECT_EQ((*Yield)[0].first.get<uint32_t>(), 0U);
+  ASSERT_TRUE(TestVM.registerModule("mine", ConstFuncWasm));
+  const auto Named = TestVM.execute("mine", "f");
+  ASSERT_TRUE(Named);
+  EXPECT_EQ((*Named)[0].first.get<uint32_t>(), 7U);
+  EXPECT_TRUE(TestVM.unregisterModule("mine"));
+  EXPECT_FALSE(TestVM.unregisterModule("own"));
 }
 
 TEST(VMTest, StructOutlivesModule) {

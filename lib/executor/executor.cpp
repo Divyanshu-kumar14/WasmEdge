@@ -99,38 +99,42 @@ Executor::instantiateModule(Runtime::StoreManager &StoreMgr,
 /// Register a named WASM module. See "include/executor/executor.h".
 Expect<std::unique_ptr<Runtime::Instance::ModuleInstance>>
 Executor::registerModule(Runtime::StoreManager &StoreMgr,
-                         const AST::Module &Mod, std::string_view Name) {
-  return instantiate(StoreMgr, Mod, Name).map_error([this](auto E) {
-    // If statistics are enabled, dump them here.
-    // When an error occurs, subsequent execution will not run.
-    if (Stat) {
-      Stat->dumpToLog(Conf);
-    }
-    return E;
-  });
+                         const AST::Module &Mod, std::string_view Name,
+                         Runtime::RegistrationId *Id) {
+  return instantiate(StoreMgr, Mod, Name, nullptr, Id)
+      .map_error([this](auto E) {
+        // If statistics are enabled, dump them here.
+        // When an error occurs, subsequent execution will not run.
+        if (Stat) {
+          Stat->dumpToLog(Conf);
+        }
+        return E;
+      });
 }
 
 /// Register an instantiated module. See "include/executor/executor.h".
 Expect<void>
 Executor::registerModule(Runtime::StoreManager &StoreMgr,
-                         const Runtime::Instance::ModuleInstance &ModInst) {
-  return StoreMgr.registerModule(&ModInst).map_error([](auto E) {
-    spdlog::error(E);
-    spdlog::error(ErrInfo::InfoAST(ASTNodeAttr::Module));
-    return E;
-  });
+                         const Runtime::Instance::ModuleInstance &ModInst,
+                         Runtime::RegistrationId *Id) {
+  return registerModule(StoreMgr, ModInst, ModInst.getModuleName(), Id);
 }
 
 /// Register an instantiated module under an alias name.
 Expect<void>
 Executor::registerModule(Runtime::StoreManager &StoreMgr,
                          const Runtime::Instance::ModuleInstance &ModInst,
-                         std::string_view Name) {
-  return StoreMgr.registerModule(&ModInst, Name).map_error([](auto E) {
-    spdlog::error(E);
-    spdlog::error(ErrInfo::InfoAST(ASTNodeAttr::Module));
-    return E;
-  });
+                         std::string_view Name, Runtime::RegistrationId *Id) {
+  EXPECTED_TRY(const auto NewId,
+               StoreMgr.addRegistration(&ModInst, Name).map_error([](auto E) {
+                 spdlog::error(E);
+                 spdlog::error(ErrInfo::InfoAST(ASTNodeAttr::Module));
+                 return E;
+               }));
+  if (Id != nullptr) {
+    *Id = NewId;
+  }
+  return {};
 }
 
 /// Register a host function which will be invoked before calling a

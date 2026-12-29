@@ -4044,17 +4044,8 @@ WasmEdge_VMDeleteRegisteredModule(const WasmEdge_VMContext *Cxt,
     return; // Invalid input
   }
 
-  auto &VM = const_cast<WasmEdge_VMContext *>(Cxt)->VM;
-  auto &StoreMgr = VM.getStoreManager();
-  auto NameStr = genStrView(ModuleName);
-
-  // Unregister from VM
-  VM.unregisterModule(NameStr);
-
-  if (StoreMgr.findModule(NameStr)) {
-    // Unregister from StoreManager
-    StoreMgr.unregisterModule(NameStr);
-  }
+  const_cast<WasmEdge_VMContext *>(Cxt)->VM.unregisterModule(
+      genStrView(ModuleName));
 }
 
 WASMEDGE_CAPI_EXPORT void WasmEdge_VMForceDeleteRegisteredModule(

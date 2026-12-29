@@ -6097,9 +6097,11 @@ TEST(APIUnitTest, VM) {
  * 1.  Delete a provider module that has active consumer dependencies.
  * 2.  Delete a provider module with anonymous consumer dependencies.
  * 3.  Delete a provider module in share store VM with cross-VM consumer.
- * 4.  Delete a provider module through a borrower VM in a shared store VM.
+ * 4.  Delete a provider module in a shared store through a VM that did not
+ * register it.
  * 5.  Unregister a host-owned provider module from a borrower VM
- * 6.  Unregister a host-owned provider from a shared store VM.
+ * 6.  Unregister a host-owned provider from a shared store VM. Only the VM that
+ * registered it can do this.
  * 7.  Owner VM deletion with cross-VM dependencies in a shared store.
  * 8.  Delete a borrower VM instance while sharing a host-owned module across
  * multiple VMs.
@@ -6295,8 +6297,8 @@ TEST(APIUnitTest, VMDeleteModuleInUse) {
   }
 
   {
-    // Case 4: deleting via a borrower VM unlinks the module from the shared
-    // store, but it stays executable for other borrowers.
+    // Case 4: deleting via a VM that did not register the module changes
+    // nothing. The VM that registered it removes it from the shared store.
     WasmEdge_StoreContext *SharedStore = WasmEdge_StoreCreate();
     WasmEdge_VMContext *VM1 = WasmEdge_VMCreate(nullptr, SharedStore);
     WasmEdge_VMContext *VM2 = WasmEdge_VMCreate(nullptr, SharedStore);
@@ -6323,16 +6325,21 @@ TEST(APIUnitTest, VMDeleteModuleInUse) {
     // Deleting the module from VM2
     WasmEdge_VMDeleteRegisteredModule(VM2, PName);
 
-    // We can't find the module in the Store, but it should still be alive in
-    // VM1
-    EXPECT_EQ(WasmEdge_StoreFindModule(SharedStore, PName), nullptr);
-    EXPECT_EQ(WasmEdge_VMListRegisteredModuleLength(VM1), OriginalCount);
-    EXPECT_EQ(WasmEdge_VMListRegisteredModuleLength(VM2), OriginalCount);
+    // The module is still in the store
+    EXPECT_EQ(WasmEdge_StoreFindModule(SharedStore, PName), ModInst);
+    EXPECT_EQ(WasmEdge_VMListRegisteredModuleLength(VM1), OriginalCount + 1);
+    EXPECT_EQ(WasmEdge_VMListRegisteredModuleLength(VM2), OriginalCount + 1);
 
     // We still can execute functions from the module in VM1
     Res = WasmEdge_ExecutorInvoke(Exec, FuncInst, Params, 2, Returns, 1);
     EXPECT_TRUE(WasmEdge_ResultOK(Res));
     EXPECT_EQ(WasmEdge_ValueGetI32(Returns[0]), 30);
+
+    // Deleting the module from VM1
+    WasmEdge_VMDeleteRegisteredModule(VM1, PName);
+    EXPECT_EQ(WasmEdge_StoreFindModule(SharedStore, PName), nullptr);
+    EXPECT_EQ(WasmEdge_VMListRegisteredModuleLength(VM1), OriginalCount);
+    EXPECT_EQ(WasmEdge_VMListRegisteredModuleLength(VM2), OriginalCount);
 
     // Cleanup
     WasmEdge_VMDelete(VM1);
@@ -6419,6 +6426,10 @@ TEST(APIUnitTest, VMDeleteModuleInUse) {
         VM2, CName2, ConsumerWasm.data(),
         static_cast<uint32_t>(ConsumerWasm.size()));
     EXPECT_TRUE(WasmEdge_ResultOK(Res));
+
+    // VM2 did not register the host provider, so it changes nothing.
+    WasmEdge_VMDeleteRegisteredModule(VM2, PName);
+    EXPECT_EQ(WasmEdge_StoreFindModule(SharedStore, PName), HostModP1);
 
     // Delete the host provider via VM1.
     WasmEdge_VMDeleteRegisteredModule(VM1, PName);
@@ -7119,6 +7130,7 @@ TEST(APIUnitTest, VMDeleteRegisteredModule) {
   //   2.  A name that is not registered.
   //   3.  Invalid input.
   //   4.  The deprecated name of the function.
+  //   5.  A finalizer registers a new module under the same name.
 
   // A registered module.
   {
@@ -7209,6 +7221,60 @@ TEST(APIUnitTest, VMDeleteRegisteredModule) {
     WasmEdge_StringDelete(ModuleName);
     WasmEdge_VMDelete(VMCxt);
     WasmEdge_ConfigureDelete(Conf);
+  }
+
+  // A finalizer registers a new module under the same name.
+  {
+    WasmEdge_StoreContext *Store = WasmEdge_StoreCreate();
+    WasmEdge_VMContext *VMCxt = WasmEdge_VMCreate(nullptr, Store);
+    WasmEdge_VMContext *Peer = WasmEdge_VMCreate(nullptr, Store);
+    const WasmEdge_String ModuleName = WasmEdge_StringWrap("m", 1);
+    const WasmEdge_String HostName = WasmEdge_StringWrap("provider", 8);
+    const WasmEdge_String FuncName = WasmEdge_StringWrap("add_func", 8);
+    const auto Finalize = [](void *Data) {
+      EXPECT_TRUE(WasmEdge_ResultOK(WasmEdge_VMRegisterModuleFromBuffer(
+          static_cast<WasmEdge_VMContext *>(Data), WasmEdge_StringWrap("m", 1),
+          Provider1Wasm.data(), static_cast<uint32_t>(Provider1Wasm.size()))));
+    };
+    const auto Add = [](void *, const WasmEdge_CallingFrameContext *,
+                        const WasmEdge_Value *,
+                        WasmEdge_Value *) -> WasmEdge_Result {
+      return WasmEdge_Result_Success;
+    };
+    WasmEdge_ModuleInstanceContext *Host =
+        WasmEdge_ModuleInstanceCreateWithData(HostName, Peer, Finalize);
+    const WasmEdge_ValType Types[2] = {WasmEdge_ValTypeGenI32(),
+                                       WasmEdge_ValTypeGenI32()};
+    WasmEdge_FunctionTypeContext *FType =
+        WasmEdge_FunctionTypeCreate(Types, 2, Types, 1);
+    WasmEdge_ModuleInstanceAddFunction(
+        Host, FuncName,
+        WasmEdge_FunctionInstanceCreate(FType, Add, nullptr, 0));
+    WasmEdge_FunctionTypeDelete(FType);
+    EXPECT_TRUE(
+        WasmEdge_ResultOK(WasmEdge_VMRegisterModuleFromImport(VMCxt, Host)));
+    EXPECT_TRUE(WasmEdge_ResultOK(WasmEdge_VMRegisterModuleFromBuffer(
+        VMCxt, ModuleName, ConsumerWasm.data(),
+        static_cast<uint32_t>(ConsumerWasm.size()))));
+    // The importer keeps the host module, so both end together.
+    WasmEdge_ModuleInstanceDelete(Host);
+    const WasmEdge_ModuleInstanceContext *Old =
+        WasmEdge_StoreFindModule(Store, ModuleName);
+    EXPECT_EQ(WasmEdge_ModuleInstanceFindFunction(Old, FuncName), nullptr);
+
+    WasmEdge_VMDeleteRegisteredModule(VMCxt, ModuleName);
+    // Only the new module exports this function.
+    const WasmEdge_ModuleInstanceContext *New =
+        WasmEdge_StoreFindModule(Store, ModuleName);
+    EXPECT_NE(New, nullptr);
+    EXPECT_NE(WasmEdge_ModuleInstanceFindFunction(New, FuncName), nullptr);
+    WasmEdge_VMDeleteRegisteredModule(VMCxt, ModuleName);
+    EXPECT_EQ(WasmEdge_StoreFindModule(Store, ModuleName), New);
+
+    // Cleanup
+    WasmEdge_VMDelete(Peer);
+    WasmEdge_VMDelete(VMCxt);
+    WasmEdge_StoreDelete(Store);
   }
 }
 

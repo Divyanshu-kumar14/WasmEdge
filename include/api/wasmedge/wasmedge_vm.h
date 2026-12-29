@@ -598,7 +598,8 @@ WasmEdge_VMGetFunctionTypeRegistered(
 /// After calling this function, the statistics, loaded module, the instantiated
 /// instances, and the registered instances except the WASI and plug-ins will
 /// all be cleared. The VM still retains the references that the host did not
-/// release.
+/// release. If the VM uses a store that the caller passed to
+/// `WasmEdge_VMCreate`, only the registrations of this VM are removed from it.
 ///
 /// This function waits for the end of each asynchronous execution of the VM,
 /// and does not stop them. So it does not return if one of them never ends. An
@@ -658,9 +659,22 @@ WasmEdge_VMGetFunctionList(const WasmEdge_VMContext *Cxt,
 
 /// Unregister and trigger the deletion of a registered module from the VM.
 ///
-/// This function unregisters the module with the given name from the VM.
-/// The module will be safely destroyed only when there are no remaining
-/// dependencies from other modules
+/// This function acts only on a module that this VM registered. It removes the
+/// newest registration that the VM made under the given name. A module that
+/// another VM or the host registered under this name in a shared store stays.
+/// If the VM registered no module under the name, this function does nothing.
+///
+/// Then the VM deletes the module if it instantiated the module itself. The
+/// module stays in memory while another module depends on it, or while a call
+/// by name, such as `WasmEdge_VMExecuteRegistered`, runs it. If such a call
+/// still runs at the time of this function, the module also stays in memory
+/// after the end of the call, and the finalizers that wait for its end do not
+/// run. A later version will collect such modules.
+///
+/// A module instance that the caller registered with
+/// `WasmEdge_VMRegisterModuleFromImport` still belongs to the caller. The WASI
+/// module and the plug-in modules lose only their names, and live until the
+/// reset or the deletion of the VM.
 ///
 /// \param Cxt the WasmEdge_VMContext to delete the module from.
 /// \param ModuleName the name of the module to delete.

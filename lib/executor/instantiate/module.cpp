@@ -140,7 +140,8 @@ Executor::instantiateModule(const CoreModuleFinder &ModuleFinder,
 // Instantiate module instance. See "include/executor/executor.h".
 Expect<std::unique_ptr<Runtime::Instance::ModuleInstance>>
 Executor::instantiate(Runtime::StoreManager &StoreMgr, const AST::Module &Mod,
-                      std::optional<std::string_view> Name, StopState *Stop) {
+                      std::optional<std::string_view> Name, StopState *Stop,
+                      Runtime::RegistrationId *Id) {
   // Check that the module is validated.
   if (unlikely(!Mod.getIsValidated())) {
     spdlog::error(ErrCode::Value::NotValidated);
@@ -218,13 +219,17 @@ Executor::instantiate(Runtime::StoreManager &StoreMgr, const AST::Module &Mod,
 
   // For a named module, register it in the store.
   if (Name.has_value()) {
-    EXPECTED_TRY(StoreMgr.registerModule(ModInst.get())
+    EXPECTED_TRY(const auto NewId,
+                 StoreMgr.addRegistration(ModInst.get(), Name.value())
                      .map_error([&StoreMgr, &ModInst](auto E) {
                        spdlog::error(E);
                        spdlog::error(ErrInfo::InfoAST(ASTNodeAttr::Module));
                        StoreMgr.recycleModule(std::move(ModInst));
                        return E;
                      }));
+    if (Id != nullptr) {
+      *Id = NewId;
+    }
   }
 
   return ModInst;

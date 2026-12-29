@@ -218,19 +218,23 @@ public:
                                  const AST::Module &Mod,
                                  StopState *Stop = nullptr);
 
-  /// Instantiate and register a WASM module as a named module instance.
+  /// Instantiate and register a WASM module as a named module instance. A
+  /// success writes the id of the registration to `Id` if it is not null, also
+  /// in the two functions below.
   Expect<std::unique_ptr<Runtime::Instance::ModuleInstance>>
   registerModule(Runtime::StoreManager &StoreMgr, const AST::Module &Mod,
-                 std::string_view Name);
+                 std::string_view Name, Runtime::RegistrationId *Id = nullptr);
 
   /// Register an instantiated module as a named module instance.
   Expect<void> registerModule(Runtime::StoreManager &StoreMgr,
-                              const Runtime::Instance::ModuleInstance &ModInst);
+                              const Runtime::Instance::ModuleInstance &ModInst,
+                              Runtime::RegistrationId *Id = nullptr);
 
   /// Register an instantiated module under the given alias name.
   Expect<void> registerModule(Runtime::StoreManager &StoreMgr,
                               const Runtime::Instance::ModuleInstance &ModInst,
-                              std::string_view Name);
+                              std::string_view Name,
+                              Runtime::RegistrationId *Id = nullptr);
 
   /// Register a host function which will be invoked before calling a
   /// host function. Each call runs its own copy of `HostFunc`. The last copy
@@ -353,11 +357,12 @@ private:
 
   /// \name Functions for instantiation.
   /// @{
-  /// Instantiation of Module Instance.
+  /// Instantiation of Module Instance. With a name, it also registers the
+  /// module, and writes the id of the registration to `Id` if it is not null.
   Expect<std::unique_ptr<Runtime::Instance::ModuleInstance>>
   instantiate(Runtime::StoreManager &StoreMgr, const AST::Module &Mod,
               std::optional<std::string_view> Name = std::nullopt,
-              StopState *Stop = nullptr);
+              StopState *Stop = nullptr, Runtime::RegistrationId *Id = nullptr);
 
   /// Instantiation of Imports.
   Expect<void> instantiate(const CoreModuleFinder &ModuleFinder,
