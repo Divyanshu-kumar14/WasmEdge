@@ -2662,6 +2662,60 @@ TEST(VMTest, PluginLoadIds) {
   HasCounted = false;
 }
 
+TEST(VMTest, RegistrationWithoutMemory) {
+  // Test a registration of a host module when one of its allocations fails, for
+  // each of them.
+  //
+  //   1.  A failure leaves no entry in the store and no link of the module, and
+  //       freezes no export.
+  //   2.  The registration without a failure makes all three.
+#if WASMEDGE_TEST_HAS_ALLOC_FAIL
+  struct LinkedModule : Runtime::Instance::ModuleInstance {
+    using ModuleInstance::ModuleInstance;
+    std::size_t getLinkNum() const { return LinkedStore.size(); }
+  };
+  // Too long for a string without an allocation.
+  const std::string Name(100, 'n');
+  LinkedModule Host("host");
+  Runtime::StoreManager Store;
+  VM::VM TestVM{Configure(), Store};
+  const auto Size = Store.getModuleListSize();
+  uint32_t Failures = 0;
+  bool Failed = true;
+  for (int64_t I = 0; Failed && !HasFailure(); ++I) {
+    SCOPED_TRACE(I);
+    Expect<void> Res;
+    AllocFail::Allowed = I;
+    try {
+      Res = TestVM.registerModule(Name, Host);
+    } catch (const std::bad_alloc &) {
+    }
+    Failed = AllocFail::Allowed < 0;
+    AllocFail::Allowed = -1;
+    if (Failed) {
+      // 1.
+      ++Failures;
+      EXPECT_EQ(Store.getModuleListSize(), Size);
+      EXPECT_EQ(Store.findModule(Name), nullptr);
+      EXPECT_EQ(Host.getLinkNum(), 0U);
+      EXPECT_FALSE(Host.isInstantiateFinalized());
+      EXPECT_TRUE(Host.addHostFunc("f" + std::to_string(I),
+                                   std::make_unique<CallTest>([] {})));
+    } else {
+      // 2.
+      EXPECT_TRUE(Res);
+      EXPECT_EQ(Store.findModule(Name), &Host);
+      EXPECT_EQ(Host.getLinkNum(), 1U);
+      EXPECT_TRUE(Host.isInstantiateFinalized());
+    }
+  }
+  // The entry, the link, and their names.
+  EXPECT_GE(Failures, 4U);
+#else
+  GTEST_SKIP() << "the test binary cannot make an allocation fail";
+#endif
+}
+
 TEST(VMTest, CleanupWithoutMemory) {
   // Test a cleanup when one of its allocations fails, for each of them. The VM
   // has an importer and its provider. Each module ends once, with no lock of

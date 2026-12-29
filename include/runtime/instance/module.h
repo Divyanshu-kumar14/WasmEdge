@@ -298,9 +298,11 @@ public:
   /// Add existing instances and move ownership with the export name.
   ///
   /// These functions fail with `ErrCode::Value::WrongVMWorkflow` if the module
-  /// instance has already been finalized, i.e. it has been used during
-  /// execution and become immutable. On failure the passed-in `unique_ptr` is
-  /// not moved from, so the caller retains ownership of the instance.
+  /// instance has already been finalized. Its first registration in a store
+  /// finalizes it, and so does the first call of one of its host functions. On
+  /// failure the passed-in `unique_ptr` is not moved from, so the caller
+  /// retains ownership of the instance. A finalized module also leaves the
+  /// type, the module, and the node index of the instance as they are.
   Expect<void> addHostFunc(std::string_view Name,
                            std::unique_ptr<HostFunctionBase> &&Func) {
     std::unique_lock Lock(Mutex);
@@ -1107,9 +1109,19 @@ protected:
     std::string Name;
   };
   using LinkedStoreKey = std::pair<const StoreHandle *, RegistrationId>;
+  /// The built-in < gives no order for pointers to different objects.
+  struct LinkedStoreLess {
+    bool operator()(const LinkedStoreKey &Lhs,
+                    const LinkedStoreKey &Rhs) const noexcept {
+      if (Lhs.first != Rhs.first) {
+        return std::less<const StoreHandle *>()(Lhs.first, Rhs.first);
+      }
+      return Lhs.second < Rhs.second;
+    }
+  };
   /// The links of this module. A store can have more than one of them, because
   /// it can list the module under several names.
-  std::map<LinkedStoreKey, StoreLink> LinkedStore;
+  std::map<LinkedStoreKey, StoreLink, LinkedStoreLess> LinkedStore;
   /// Guards `LinkedStore` only. A thread can take it under the lock of a store,
   /// and never while it holds `Mutex`.
   mutable std::mutex LinkMutex;

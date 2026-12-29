@@ -115,7 +115,8 @@ public:
   /// give the id of the registration. Fails with RuntimeInitFailed if the
   /// instance has no node, with ModuleNameConflict if the name is taken, and
   /// with ModuleReleased after the release of the instance started. A failure
-  /// leaves no entry and no link.
+  /// leaves no entry and no link. The first success finalizes the instance, so
+  /// it takes no export after that. A failure does not finalize it.
   Expect<RegistrationId>
   addRegistration(const Instance::ModuleInstance *ModInst,
                   std::string_view Name) {
@@ -132,6 +133,8 @@ public:
     Entry.emplace(std::string(Name), Registration{ModInst, Id});
     EXPECTED_TRY(const_cast<Instance::ModuleInstance *>(ModInst)->linkStore(
         Handle, Name, Id));
+    ModInst->finalizeInstantiation();
+    // Moves the node of the entry, so it cannot fail.
     NamedMod.merge(Entry);
     return Id;
   }
@@ -163,8 +166,9 @@ private:
   friend class Executor::Executor;
   friend class Instance::ModuleInstance;
 
-  /// One entry. The module is alive while the entry exists, but its link can be
-  /// gone already, because a release removes the link first.
+  /// One entry. The module is alive while a thread that holds the lock of the
+  /// store sees its entry. But its link can be gone already, because a release
+  /// removes the link first.
   struct Registration {
     const Instance::ModuleInstance *ModInst;
     RegistrationId Id;

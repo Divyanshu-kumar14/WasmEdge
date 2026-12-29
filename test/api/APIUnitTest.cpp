@@ -4537,6 +4537,96 @@ TEST(APIUnitTest, FinalizedModuleInstanceRecordsNothing) {
   WasmEdge_ModuleInstanceDelete(Mod);
 }
 
+TEST(APIUnitTest, AddAfterRegistrationIsRefused) {
+  // Test the functions that add an export to a registered module instance.
+  //
+  //   1.  Each of the four gives WrongVMWorkflow and adds nothing.
+  //   2.  The caller still owns the table, the memory, and the global.
+  //   3.  A second module instance takes the function, and a call through that
+  //       instance works.
+  const WasmEdge_String Name = WasmEdge_StringWrap("x", 1);
+  const WasmEdge_String OtherName = WasmEdge_StringWrap("other", 5);
+  const WasmEdge_ValType I32 = WasmEdge_ValTypeGenI32();
+  WasmEdge_VMContext *const VM = WasmEdge_VMCreate(nullptr, nullptr);
+  ASSERT_NE(VM, nullptr);
+  WasmEdge_ModuleInstanceContext *const Mod =
+      WasmEdge_ModuleInstanceCreate(WasmEdge_StringWrap("host", 4));
+  WasmEdge_ModuleInstanceContext *const Other =
+      WasmEdge_ModuleInstanceCreate(OtherName);
+  ASSERT_NE(Mod, nullptr);
+  ASSERT_NE(Other, nullptr);
+  ASSERT_TRUE(WasmEdge_ResultOK(WasmEdge_VMRegisterModuleFromImport(VM, Mod)));
+
+  WasmEdge_FunctionTypeContext *const FuncType =
+      WasmEdge_FunctionTypeCreate(nullptr, 0, &I32, 1);
+  WasmEdge_FunctionInstanceContext *const Func =
+      WasmEdge_FunctionInstanceCreate(
+          FuncType,
+          [](void *, const WasmEdge_CallingFrameContext *,
+             const WasmEdge_Value *, WasmEdge_Value *Out) {
+            Out[0] = WasmEdge_ValueGenI32(42);
+            return WasmEdge_Result_Success;
+          },
+          nullptr, 0);
+  WasmEdge_FunctionTypeDelete(FuncType);
+  WasmEdge_LimitContext *const Limit =
+      WasmEdge_LimitCreateWithMax(1, 2, false, false);
+  WasmEdge_TableTypeContext *const TabType =
+      WasmEdge_TableTypeCreate(WasmEdge_ValTypeGenFuncRef(), Limit);
+  WasmEdge_TableInstanceContext *const Tab =
+      WasmEdge_TableInstanceCreate(TabType);
+  WasmEdge_TableTypeDelete(TabType);
+  WasmEdge_MemoryTypeContext *const MemType = WasmEdge_MemoryTypeCreate(Limit);
+  WasmEdge_MemoryInstanceContext *const Mem =
+      WasmEdge_MemoryInstanceCreate(MemType);
+  WasmEdge_MemoryTypeDelete(MemType);
+  WasmEdge_LimitDelete(Limit);
+  WasmEdge_GlobalTypeContext *const GlobType =
+      WasmEdge_GlobalTypeCreate(I32, WasmEdge_Mutability_Const);
+  WasmEdge_GlobalInstanceContext *const Glob =
+      WasmEdge_GlobalInstanceCreate(GlobType, WasmEdge_ValueGenI32(666));
+  WasmEdge_GlobalTypeDelete(GlobType);
+  ASSERT_NE(Func, nullptr);
+  ASSERT_NE(Tab, nullptr);
+  ASSERT_NE(Mem, nullptr);
+  ASSERT_NE(Glob, nullptr);
+
+  // 1. Each of the four gives WrongVMWorkflow and adds nothing.
+  EXPECT_TRUE(isErrMatch(WasmEdge_ErrCode_WrongVMWorkflow,
+                         WasmEdge_ModuleInstanceAddFunction(Mod, Name, Func)));
+  EXPECT_TRUE(isErrMatch(WasmEdge_ErrCode_WrongVMWorkflow,
+                         WasmEdge_ModuleInstanceAddTable(Mod, Name, Tab)));
+  EXPECT_TRUE(isErrMatch(WasmEdge_ErrCode_WrongVMWorkflow,
+                         WasmEdge_ModuleInstanceAddMemory(Mod, Name, Mem)));
+  EXPECT_TRUE(isErrMatch(WasmEdge_ErrCode_WrongVMWorkflow,
+                         WasmEdge_ModuleInstanceAddGlobal(Mod, Name, Glob)));
+  EXPECT_EQ(WasmEdge_ModuleInstanceListFunctionLength(Mod), 0U);
+  EXPECT_EQ(WasmEdge_ModuleInstanceListTableLength(Mod), 0U);
+  EXPECT_EQ(WasmEdge_ModuleInstanceListMemoryLength(Mod), 0U);
+  EXPECT_EQ(WasmEdge_ModuleInstanceListGlobalLength(Mod), 0U);
+
+  // 2. The caller still owns the table, the memory, and the global.
+  EXPECT_EQ(WasmEdge_TableInstanceGetSize(Tab), 1U);
+  EXPECT_EQ(WasmEdge_MemoryInstanceGetPageSize(Mem), 1U);
+  EXPECT_EQ(WasmEdge_ValueGetI32(WasmEdge_GlobalInstanceGetValue(Glob)), 666);
+  WasmEdge_TableInstanceDelete(Tab);
+  WasmEdge_MemoryInstanceDelete(Mem);
+  WasmEdge_GlobalInstanceDelete(Glob);
+
+  // 3. A second module instance takes the function, and a call works.
+  EXPECT_TRUE(
+      WasmEdge_ResultOK(WasmEdge_ModuleInstanceAddFunction(Other, Name, Func)));
+  EXPECT_TRUE(
+      WasmEdge_ResultOK(WasmEdge_VMRegisterModuleFromImport(VM, Other)));
+  WasmEdge_Value Ret = WasmEdge_ValueGenI32(0);
+  EXPECT_TRUE(WasmEdge_ResultOK(
+      WasmEdge_VMExecuteRegistered(VM, OtherName, Name, nullptr, 0, &Ret, 1)));
+  EXPECT_EQ(WasmEdge_ValueGetI32(Ret), 42);
+  WasmEdge_VMDelete(VM);
+  WasmEdge_ModuleInstanceDelete(Other);
+  WasmEdge_ModuleInstanceDelete(Mod);
+}
+
 #if defined(__ELF__) &&                                                        \
     (defined(__GLIBC__) || (defined(__ANDROID__) && __ANDROID_API__ >= 24))
 TEST(APIUnitTest, VersionedAddRecordsMissingFunction) {

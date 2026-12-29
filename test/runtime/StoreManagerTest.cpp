@@ -15,8 +15,13 @@
 
 #include "runtime/storemgr.h"
 
+#include "ast/type.h"
 #include "common/errcode.h"
+#include "common/types.h"
+#include "runtime/callingframe.h"
+#include "runtime/hostfunc.h"
 #include "runtime/instance/module.h"
+#include "runtime/refheap.h"
 
 #include <gtest/gtest.h>
 
@@ -25,6 +30,7 @@
 #include <memory>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 namespace {
 
@@ -35,6 +41,18 @@ using namespace std::literals;
 Runtime::Instance::ModuleInstance *makeCounted(uint32_t &Ends) {
   return new Runtime::Instance::ModuleInstance(
       "m", &Ends, [](void *Data) { ++*static_cast<uint32_t *>(Data); });
+}
+
+struct Nop : public Runtime::HostFunction<Nop> {
+  Expect<void> body(const Runtime::CallingFrame &) { return {}; }
+};
+
+// Node index in the slot of a function.
+uint32_t getNodeIndex(const Runtime::Instance::FunctionInstance &Func) {
+  const auto *Header =
+      Runtime::RefHeap::getGlobal()->getHeader(Func.getHeapOffset());
+  EXPECT_NE(Header, nullptr);
+  return Header != nullptr ? Header->GrayNext.load() : 0;
 }
 
 // Runs both functions at the same time, `Second` on the calling thread.
@@ -239,6 +257,119 @@ TEST(StoreManagerTest, StoreEndRacesRelease) {
       EXPECT_EQ(Store.getModuleListSize(), 1U);
     }
     EXPECT_EQ(Ends, Rounds);
+  }
+}
+
+TEST(StoreManagerTest, FirstLinkFreezesExports) {
+  // Test the exports of a host module after its first registration.
+  //
+  //   1.  Each function that adds an export gives WrongVMWorkflow, and the
+  //       caller keeps the object.
+  //   2.  The refused function and table are as before.
+  //   3.  The module has the same exports as before.
+  //   4.  A second module takes the refused function and table.
+  //   5.  Another registration of the frozen module succeeds.
+  using Runtime::Instance::FunctionInstance;
+  using Runtime::Instance::GlobalInstance;
+  using Runtime::Instance::MemoryInstance;
+  using Runtime::Instance::TableInstance;
+  const AST::TableType TabType(TypeCode::FuncRef, 1);
+  Runtime::Instance::ModuleInstance Mod("m"), Other("other");
+  ASSERT_NE(Other.getNode(), nullptr);
+  ASSERT_TRUE(Mod.addHostFunc("f", std::make_unique<Nop>()));
+  ASSERT_TRUE(Mod.addHostTable("t", std::make_unique<TableInstance>(TabType)));
+  const auto *const OldFunc = Mod.findFuncExports("f");
+  const auto *const OldTab = Mod.findTableExports("t");
+  Runtime::StoreManager Store;
+  EXPECT_FALSE(Mod.isInstantiateFinalized());
+  ASSERT_TRUE(Store.registerModule(&Mod));
+  EXPECT_TRUE(Mod.isInstantiateFinalized());
+
+  // 1. Each add gives WrongVMWorkflow, and the caller keeps the object.
+  const auto ExpectRefused = [](const Expect<void> &Res, const auto &Object) {
+    ASSERT_FALSE(Res);
+    EXPECT_EQ(Res.error(), ErrCode::Value::WrongVMWorkflow);
+    EXPECT_NE(Object.get(), nullptr);
+  };
+  std::unique_ptr<Runtime::HostFunctionBase> Host = std::make_unique<Nop>();
+  auto Func = FunctionInstance::create(std::make_unique<Nop>());
+  ASSERT_TRUE(Func);
+  const uint32_t TypeIdx = (*Func)->getTypeIndex();
+  auto Tab = std::make_unique<TableInstance>(TabType);
+  auto Mem = std::make_unique<MemoryInstance>(AST::MemoryType(1));
+  auto Glob = std::make_unique<GlobalInstance>(
+      AST::GlobalType(TypeCode::I32, ValMut::Const), ValVariant(UINT32_C(7)));
+  ExpectRefused(Mod.addHostFunc("f", std::move(Host)), Host);
+  ExpectRefused(Mod.addHostFunc("f2", std::move(*Func)), *Func);
+  ExpectRefused(Mod.addHostTable("t", std::move(Tab)), Tab);
+  ExpectRefused(Mod.addHostMemory("m", std::move(Mem)), Mem);
+  ExpectRefused(Mod.addHostGlobal("g", std::move(Glob)), Glob);
+  ASSERT_FALSE(HasFatalFailure());
+
+  // 2. The refused function and table are as before.
+  EXPECT_EQ((*Func)->getModule(), nullptr);
+  EXPECT_EQ((*Func)->getTypeIndex(), TypeIdx);
+  EXPECT_EQ(getNodeIndex(**Func), 0U);
+  EXPECT_EQ(Tab->getModule(), nullptr);
+
+  // 3. The module has the same exports as before.
+  EXPECT_FALSE(Mod.getHostAddError());
+  EXPECT_EQ(Mod.getTypeList().size(), 1U);
+  EXPECT_EQ(Mod.getFuncExportNum(), 1U);
+  EXPECT_EQ(Mod.getTableExportNum(), 1U);
+  EXPECT_EQ(Mod.getMemoryExportNum(), 0U);
+  EXPECT_EQ(Mod.getGlobalExportNum(), 0U);
+  EXPECT_EQ(Mod.findFuncExports("f"), OldFunc);
+  EXPECT_EQ(Mod.findTableExports("t"), OldTab);
+
+  // 4. A second module takes the refused function and table.
+  const auto *const FuncPtr = Func->get();
+  const auto *const TabPtr = Tab.get();
+  ASSERT_TRUE(Other.addHostFunc("f", std::move(*Func)));
+  ASSERT_TRUE(Other.addHostTable("t", std::move(Tab)));
+  EXPECT_EQ(Other.findFuncExports("f"), FuncPtr);
+  EXPECT_EQ(FuncPtr->getModule(), &Other);
+  EXPECT_EQ(getNodeIndex(*FuncPtr), Other.getNode()->Index);
+  EXPECT_EQ(Other.findTableExports("t"), TabPtr);
+  EXPECT_EQ(TabPtr->getModule(), &Other);
+
+  // 5. Another registration of the frozen module succeeds.
+  EXPECT_TRUE(Store.registerModule(&Mod, "alias"sv));
+  EXPECT_EQ(Store.findModule("alias"sv), &Mod);
+}
+
+TEST(StoreManagerTest, FailedRegistrationFreezesNothing) {
+  // Test the exports of a host module after a failed registration.
+  //
+  //   1.  A duplicate name freezes nothing, and a later add succeeds.
+  //   2.  ModuleReleased freezes nothing.
+  Runtime::StoreManager Store;
+  Runtime::Instance::ModuleInstance First("m");
+  ASSERT_TRUE(Store.registerModule(&First));
+
+  // 1. A duplicate name freezes nothing, and a later add succeeds.
+  {
+    Runtime::Instance::ModuleInstance Mod("m");
+    const auto Res = Store.registerModule(&Mod);
+    ASSERT_FALSE(Res);
+    EXPECT_EQ(Res.error(), ErrCode::Value::ModuleNameConflict);
+    EXPECT_FALSE(Mod.isInstantiateFinalized());
+    EXPECT_TRUE(Mod.addHostFunc("f", std::make_unique<Nop>()));
+    EXPECT_EQ(Mod.getFuncExportNum(), 1U);
+  }
+
+  // 2. ModuleReleased freezes nothing.
+  {
+    uint32_t Ends = 0;
+    auto *const Mod = makeCounted(Ends);
+    ASSERT_TRUE(Mod->addHolder());
+    Mod->terminate();
+    const auto Res = Store.registerModule(Mod, "released"sv);
+    ASSERT_FALSE(Res);
+    EXPECT_EQ(Res.error(), ErrCode::Value::ModuleReleased);
+    EXPECT_FALSE(Mod->isInstantiateFinalized());
+    Mod->releaseHolder();
+    EXPECT_EQ(Ends, 1U);
   }
 }
 
