@@ -3380,7 +3380,7 @@ wasm::Val wasm::Global::get() const {
   auto *self = static_cast<const wasm_global_t *>(this);
   const auto &vt = self->inst->getGlobalType().getValType();
   const auto val = self->inst->getValue();
-  if (vt.isRefType()) {
+  if (vt.isFuncRefType()) {
     WasmEdge::Runtime::markEscaped(val.get<WasmEdge::RefVariant>(), nullptr);
   }
   return conv_cppval_from_wasmedge(self->store, val, vt);
@@ -3458,8 +3458,8 @@ wasm::own<wasm::Ref> wasm::Table::get(wasm::Table::size_t index) const {
   auto *inst = self->inst;
   if (auto res = inst->loadRef(static_cast<uint32_t>(index));
       res && !(*res).isNull()) {
-    WasmEdge::Runtime::markEscaped(*res, nullptr);
     if (inst->getTableType().getRefType().isFuncRefType()) {
+      WasmEdge::Runtime::markEscaped(*res, nullptr);
       // Non-owning wrap; the FunctionInstance lives in the table's module.
       return make_funcref(self->store, retrieve_funcinst(*res));
     } else if (inst->getTableType().getRefType().isExternRefType()) {
