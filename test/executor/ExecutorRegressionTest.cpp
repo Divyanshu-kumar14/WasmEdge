@@ -3591,6 +3591,7 @@ TEST(ExecutorRegressionTest, UnescapedModuleEnds) {
     if (!Res->empty()) {
       EXPECT_EQ((*Res)[0].first.get<uint32_t>(), 7U);
     }
+    EXPECT_FALSE(EscapeTest::isEscaped(**Inst));
   }
   Inst->release()->terminate();
   EXPECT_EQ(Modules.getPendingCount(), Pending);

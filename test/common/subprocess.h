@@ -19,11 +19,12 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
+
 #if !WASMEDGE_OS_WINDOWS
 
 #include <algorithm>
 #include <cerrno>
-#include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -341,10 +342,14 @@ namespace WasmEdge::Subprocess {
 /// Run the part `Body` of a test, which leaves modules pending. No collection
 /// frees them yet, so they are a leak. The body runs in a child that ends with
 /// no leak check. Windows has no such check, so there it runs in this process.
+/// A child that still runs after `Limit` is killed.
 ///
 /// The child ends with `_exit`, which also skips the coverage data. So the body
 /// does not count in the coverage job until module collections run.
-template <typename Fn> void runWithPendingModules(Fn &&Body) {
+template <typename Fn>
+void runWithPendingModules(
+    Fn &&Body,
+    [[maybe_unused]] std::chrono::seconds Limit = std::chrono::seconds(300)) {
 #if WASMEDGE_OS_WINDOWS
   Body();
 #else
@@ -354,7 +359,7 @@ template <typename Fn> void runWithPendingModules(Fn &&Body) {
         std::fflush(nullptr);
         _exit(testing::Test::HasFailure() ? 1 : 0);
       },
-      std::chrono::seconds(300));
+      Limit);
   EXPECT_FALSE(Res.TimedOut);
   EXPECT_EQ(Res.ExitCode, 0) << Res.Output;
   // The early end skips the exit code of ThreadSanitizer.

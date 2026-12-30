@@ -3732,7 +3732,9 @@ TEST(CoredumpTest, RefusedAfterShutdown) {
   // Test the calls after the shutdown of the collector. Each one gives the
   // error of a late call and changes nothing.
 #if !WASMEDGE_OS_WINDOWS
-  const auto Res = Subprocess::runChild(
+  // The functions of both guests are in tables of the hosts, or were checked
+  // for them, so the guests stay pending.
+  Subprocess::runWithPendingModules(
       [] {
         CoredumpState State;
         Bytes Content;
@@ -3763,11 +3765,8 @@ TEST(CoredumpTest, RefusedAfterShutdown) {
         EXPECT_EQ(Target.GrownTable->getSize(), 1U);
         EXPECT_EQ(Target.ShrunkTable->getSize(), 6U);
         EXPECT_TRUE(hasOnly(*Target.Shrunk, 65000, 66000, 0x22));
-        return 0;
       },
       60s);
-  EXPECT_FALSE(Res.TimedOut);
-  EXPECT_EQ(Res.ExitCode, 0) << Res.Output;
 #else
   GTEST_SKIP() << "the child process needs POSIX";
 #endif

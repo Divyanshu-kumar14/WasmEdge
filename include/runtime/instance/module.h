@@ -340,6 +340,9 @@ public:
   /// `ErrCode::Value::TypeMismatch` if a type index in the type of the function
   /// names another type in this module. The function then stays as it is, and
   /// the module records the error.
+  ///
+  /// A reference to a function of this module that a table or a global holds
+  /// before `addHostTable` or `addHostGlobal` adds it makes this module escape.
   Expect<void> addHostFunc(std::string_view Name,
                            std::unique_ptr<HostFunctionBase> &&Func) {
     std::unique_lock Lock(Mutex);

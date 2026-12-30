@@ -3437,7 +3437,7 @@ TEST(VMTest, FailedModuleStaysCallable) {
   // Test a module whose instantiation fails after it wrote a function in the
   // table of another module. A call through the table works after the VM, the
   // store, and the AST of the failed module ended. Each case runs in the
-  // interpreter and in JIT code.
+  // interpreter and, in a build with LLVM, in JIT code.
   //
   //   1.  A later segment is out of bounds.
   //   2.  The start function traps.
