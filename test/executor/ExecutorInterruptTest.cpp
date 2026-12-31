@@ -185,8 +185,10 @@ TEST(ExecutorInterruptTest, AtomicWait) {
       {
         std::unique_lock<std::mutex> Lock(MemInst->getWaiterMapMutex());
         for (auto &Entry : MemInst->getWaiterMap()) {
-          std::unique_lock<std::mutex> EntryLock(Entry.second.Mutex);
-          Entry.second.Notified = true;
+          for (auto &W : Entry.second) {
+            std::unique_lock<std::mutex> EntryLock(W.Mutex);
+            W.Notified = true;
+          }
         }
       }
       MemInst->notifyAllWaiters();

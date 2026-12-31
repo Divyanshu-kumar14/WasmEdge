@@ -55,18 +55,21 @@ Executor::atomicNotify(Runtime::Instance::MemoryInstance &MemInst,
   auto &WaiterMap = MemInst.getWaiterMap();
   std::unique_lock<std::mutex> Locker(WaiterMapMtx);
   uint64_t Total = 0;
-  auto Range = WaiterMap.equal_range(Address);
-  for (auto Iterator = Range.first; Total < Count && Iterator != Range.second;
-       ++Iterator) {
+  auto MapIt = WaiterMap.find(Address);
+  if (MapIt == WaiterMap.end()) {
+    return Total;
+  }
+  for (auto Iterator = MapIt->second.begin();
+       Total < Count && Iterator != MapIt->second.end(); ++Iterator) {
     {
-      std::unique_lock<std::mutex> WaiterLocker(Iterator->second.Mutex);
-      if (Iterator->second.Notified) {
+      std::unique_lock<std::mutex> WaiterLocker(Iterator->Mutex);
+      if (Iterator->Notified) {
         // Woken before, but still in the map.
         continue;
       }
-      Iterator->second.Notified = true;
+      Iterator->Notified = true;
     }
-    Iterator->second.Cond.notify_all();
+    Iterator->Cond.notify_all();
     ++Total;
   }
   return Total;

@@ -390,31 +390,31 @@ Executor::atomicWait(Runtime::Instance::MemoryInstance &MemInst,
   auto &WaiterMapMtx = MemInst.getWaiterMapMutex();
   auto &WaiterMap = MemInst.getWaiterMap();
 
-  std::remove_reference_t<decltype(WaiterMap)>::iterator WaiterIterator;
+  std::list<Runtime::Instance::MemoryInstance::Waiter>::iterator WaiterIterator;
   {
     // Compare and enqueue under the lock that atomicNotify() takes.
     std::unique_lock<std::mutex> Locker(WaiterMapMtx);
     if (AtomicObj->load() != Expected.le()) {
       return static_cast<uint64_t>(1); // NotEqual
     }
-    WaiterIterator = WaiterMap.emplace(std::piecewise_construct,
-                                       std::forward_as_tuple(Address),
-                                       std::forward_as_tuple());
+    auto &Queue = WaiterMap[Address];
+    Queue.emplace_back();
+    WaiterIterator = std::prev(Queue.end());
     // stop() marks the listed waiters. A stop that came before is seen here,
     // and is left for the other running executions if there are any.
     std::unique_lock<std::mutex> WaitersLocker(WaitersMutex);
-    Waiters.insert(&WaiterIterator->second);
+    Waiters.insert(&*WaiterIterator);
     --RunningNum;
     if (unlikely(StopToken.load(std::memory_order_relaxed) != 0)) {
-      WaiterIterator->second.Cancelled = true;
-      WaiterIterator->second.Notified = true;
+      WaiterIterator->Cancelled = true;
+      WaiterIterator->Notified = true;
       if (RunningNum == 0) {
         StopToken.store(0, std::memory_order_relaxed);
       }
     }
   }
 
-  auto &Waiter = WaiterIterator->second;
+  auto &Waiter = *WaiterIterator;
   uint64_t Result = 0; // ok
   {
     std::unique_lock<std::mutex> Locker(Waiter.Mutex);
@@ -442,7 +442,12 @@ Executor::atomicWait(Runtime::Instance::MemoryInstance &MemInst,
   }
   {
     std::unique_lock<std::mutex> Locker(WaiterMapMtx);
-    WaiterMap.erase(WaiterIterator);
+    auto MapIt = WaiterMap.find(Address);
+    assuming(MapIt != WaiterMap.end());
+    MapIt->second.erase(WaiterIterator);
+    if (MapIt->second.empty()) {
+      WaiterMap.erase(MapIt);
+    }
   }
   if (unlikely(IsCancelled)) {
     return Unexpect(ErrCode::Value::Interrupted);
