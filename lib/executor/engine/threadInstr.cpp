@@ -51,19 +51,39 @@ Executor::atomicNotify(Runtime::Instance::MemoryInstance &MemInst,
     return Unexpect(ErrCode::Value::MemoryOutOfBounds);
   }
 
+  if (Count == 0) {
+    return 0;
+  }
+
   auto &WaiterMapMtx = MemInst.getWaiterMapMutex();
   auto &WaiterMap = MemInst.getWaiterMap();
+  auto &DrainingWaiters = MemInst.getDrainingWaiters();
   std::unique_lock<std::mutex> Locker(WaiterMapMtx);
   uint64_t Total = 0;
-  auto Range = WaiterMap.equal_range(Address);
-  for (auto Iterator = Range.first; Total < Count && Iterator != Range.second;
-       ++Iterator) {
+  auto MapIt = WaiterMap.find(Address);
+  if (MapIt == WaiterMap.end()) {
+    return Total;
+  }
+  auto &Queue = MapIt->second;
+  while (Total < Count && !Queue.empty()) {
+    auto Iterator = Queue.begin();
+    bool ShouldNotify = false;
     {
-      std::unique_lock<std::mutex> WaiterLocker(Iterator->second.Mutex);
-      Iterator->second.Notified = true;
+      std::unique_lock<std::mutex> WaiterLocker(Iterator->Mutex);
+      if (!Iterator->Notified) {
+        Iterator->Notified = true;
+        ShouldNotify = true;
+      }
     }
-    Iterator->second.Cond.notify_all();
-    ++Total;
+    Iterator->Detached = true;
+    DrainingWaiters.splice(DrainingWaiters.end(), Queue, Iterator);
+    if (ShouldNotify) {
+      Iterator->Cond.notify_all();
+      ++Total;
+    }
+  }
+  if (Queue.empty()) {
+    WaiterMap.erase(MapIt);
   }
   return Total;
 }

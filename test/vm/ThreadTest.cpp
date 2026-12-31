@@ -27,6 +27,7 @@
 #include "gtest/gtest.h"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -41,6 +42,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -490,12 +492,8 @@ TEST(ThreadTest, AtomicWaitNotify) {
       {
         std::unique_lock<std::mutex> Locker(MemInst->getWaiterMapMutex());
         auto &WaiterMap = MemInst->getWaiterMap();
-        WaiterMap.emplace(std::piecewise_construct,
-                          std::forward_as_tuple(UINT64_C(8)),
-                          std::forward_as_tuple());
-        WaiterMap.emplace(std::piecewise_construct,
-                          std::forward_as_tuple(UINT64_C(8)),
-                          std::forward_as_tuple());
+        WaiterMap[UINT64_C(8)].emplace_back();
+        WaiterMap[UINT64_C(8)].emplace_back();
       }
       {
         auto Result =
@@ -814,5 +812,348 @@ TEST(ThreadTest, FaultHandler) {
   EXPECT_EQ(Stack.ss_flags & SS_ONSTACK, 0);
 }
 #endif
+
+TEST(ThreadTest, AtomicWaitNotifyFifo) {
+  // Test per-address FIFO waiter queues and notification semantics.
+  //
+  //   1.  FIFO ordering with two waiters.
+  //   2.  FIFO ordering with three waiters.
+  //   3.  Multiple notification counts (0, 2, > remaining).
+  //   4.  Back-to-back notifications with one and two waiters.
+  //   5.  Already-notified waiter at the head is skipped and detached.
+  //   6.  Independent memory addresses keep separate FIFO queues.
+  //   7.  Timeout and cancellation clean up waiter queues.
+
+  // (module
+  //   (import "env" "memory" (memory 1 1 shared))
+  //   (func (export "notify") (param i32 i32) (result i32)
+  //     (memory.atomic.notify (local.get 0) (local.get 1)))
+  //   (func (export "wait32") (param i32 i32 i64) (result i32)
+  //     (memory.atomic.wait32 (local.get 0) (local.get 1) (local.get 2))))
+  const std::array<WasmEdge::Byte, 95> Wasm{
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0e, 0x02, 0x60,
+      0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x60, 0x03, 0x7f, 0x7f, 0x7e, 0x01, 0x7f,
+      0x02, 0x10, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x06, 0x6d, 0x65, 0x6d, 0x6f,
+      0x72, 0x79, 0x02, 0x03, 0x01, 0x01, 0x03, 0x03, 0x02, 0x00, 0x01, 0x07,
+      0x13, 0x02, 0x06, 0x6e, 0x6f, 0x74, 0x69, 0x66, 0x79, 0x00, 0x00, 0x06,
+      0x77, 0x61, 0x69, 0x74, 0x33, 0x32, 0x00, 0x01, 0x0a, 0x19, 0x02, 0x0a,
+      0x00, 0x20, 0x00, 0x20, 0x01, 0xfe, 0x00, 0x02, 0x00, 0x0b, 0x0c, 0x00,
+      0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xfe, 0x01, 0x02, 0x00, 0x0b,
+  };
+  const auto kWaitLimit = std::chrono::seconds(5);
+  const std::array<WasmEdge::ValType, 2> NotifyTypes{
+      WasmEdge::ValType(WasmEdge::TypeCode::I32),
+      WasmEdge::ValType(WasmEdge::TypeCode::I32)};
+  const std::array<WasmEdge::ValType, 3> WaitTypes{
+      WasmEdge::ValType(WasmEdge::TypeCode::I32),
+      WasmEdge::ValType(WasmEdge::TypeCode::I32),
+      WasmEdge::ValType(WasmEdge::TypeCode::I64)};
+
+  WasmEdge::Runtime::Instance::ModuleInstance Env("env");
+  ASSERT_TRUE(Env.addHostMemory(
+      "memory",
+      std::make_unique<WasmEdge::Runtime::Instance::MemoryInstance>(
+          WasmEdge::AST::MemoryType(WasmEdge::AST::Limit(1, 1, false, true)))));
+  auto *MemInst = Env.findMemoryExports("memory");
+  ASSERT_NE(MemInst, nullptr);
+
+  auto MakeVM = [&]() {
+    WasmEdge::Configure Conf;
+    Conf.addProposal(WasmEdge::Proposal::Threads);
+    auto VM = std::make_unique<WasmEdge::VM::VM>(Conf);
+    EXPECT_TRUE(VM->registerModule(Env));
+    EXPECT_TRUE(VM->loadWasm(Wasm));
+    EXPECT_TRUE(VM->validate());
+    EXPECT_TRUE(VM->instantiate());
+    return VM;
+  };
+  auto Notify = [&](WasmEdge::VM::VM &VM, uint32_t Addr, uint32_t Count) {
+    auto Res = VM.execute(
+        "notify", std::initializer_list<WasmEdge::ValVariant>{Addr, Count},
+        NotifyTypes);
+    EXPECT_TRUE(Res);
+    return Res ? (*Res)[0].first.get<uint32_t>() : UINT32_MAX;
+  };
+  auto WaiterCount = [&](uint64_t Addr) {
+    std::unique_lock<std::mutex> Locker(MemInst->getWaiterMapMutex());
+    auto It = MemInst->getWaiterMap().find(Addr);
+    return It == MemInst->getWaiterMap().end() ? size_t{0} : It->second.size();
+  };
+  auto WaitForWaiterCount = [&](uint64_t Addr, size_t Expected) {
+    const auto Deadline = std::chrono::steady_clock::now() + kWaitLimit;
+    while (WaiterCount(Addr) != Expected) {
+      ASSERT_LT(std::chrono::steady_clock::now(), Deadline);
+      std::this_thread::yield();
+    }
+  };
+  auto CheckClean = [&]() {
+    std::unique_lock<std::mutex> Locker(MemInst->getWaiterMapMutex());
+    EXPECT_TRUE(MemInst->getWaiterMap().empty());
+    EXPECT_TRUE(MemInst->getDrainingWaiters().empty());
+  };
+  auto StartWait = [&](WasmEdge::VM::VM &VM, uint32_t Addr,
+                       uint64_t TimeoutNs = UINT64_C(5000000000)) {
+    return VM.asyncExecute("wait32",
+                           std::initializer_list<WasmEdge::ValVariant>{
+                               Addr, UINT32_C(0), TimeoutNs},
+                           WaitTypes);
+  };
+  auto ExpectWaitValue = [&](auto &Future, uint32_t Expected) {
+    ASSERT_TRUE(Future.waitFor(kWaitLimit));
+    auto Res = Future.get();
+    ASSERT_TRUE(Res);
+    EXPECT_EQ((*Res)[0].first.template get<uint32_t>(), Expected);
+  };
+
+  auto Notifier = MakeVM();
+  auto VmA = MakeVM();
+  auto VmB = MakeVM();
+  auto VmC = MakeVM();
+
+  // FIFO ordering with two waiters.
+  {
+    auto WaitA = StartWait(*VmA, 0);
+    WaitForWaiterCount(0, 1);
+    auto WaitB = StartWait(*VmB, 0);
+    WaitForWaiterCount(0, 2);
+
+    EXPECT_EQ(Notify(*Notifier, 0, 1), UINT32_C(1));
+    ExpectWaitValue(WaitA, UINT32_C(0));
+    EXPECT_EQ(WaiterCount(0), size_t{1});
+    EXPECT_FALSE(WaitB.waitFor(std::chrono::milliseconds(0)));
+
+    EXPECT_EQ(Notify(*Notifier, 0, 1), UINT32_C(1));
+    ExpectWaitValue(WaitB, UINT32_C(0));
+    CheckClean();
+  }
+
+  // FIFO ordering with three waiters.
+  {
+    auto WaitA = StartWait(*VmA, 0);
+    WaitForWaiterCount(0, 1);
+    auto WaitB = StartWait(*VmB, 0);
+    WaitForWaiterCount(0, 2);
+    auto WaitC = StartWait(*VmC, 0);
+    WaitForWaiterCount(0, 3);
+
+    EXPECT_EQ(Notify(*Notifier, 0, 1), UINT32_C(1));
+    ExpectWaitValue(WaitA, UINT32_C(0));
+    EXPECT_EQ(WaiterCount(0), size_t{2});
+    EXPECT_FALSE(WaitB.waitFor(std::chrono::milliseconds(0)));
+    EXPECT_FALSE(WaitC.waitFor(std::chrono::milliseconds(0)));
+
+    EXPECT_EQ(Notify(*Notifier, 0, 1), UINT32_C(1));
+    ExpectWaitValue(WaitB, UINT32_C(0));
+    EXPECT_EQ(WaiterCount(0), size_t{1});
+    EXPECT_FALSE(WaitC.waitFor(std::chrono::milliseconds(0)));
+
+    EXPECT_EQ(Notify(*Notifier, 0, 1), UINT32_C(1));
+    ExpectWaitValue(WaitC, UINT32_C(0));
+    EXPECT_EQ(Notify(*Notifier, 0, 1), UINT32_C(0));
+    CheckClean();
+  }
+
+  // Multiple notification counts (0, 2, > remaining).
+  {
+    auto WaitA = StartWait(*VmA, 0);
+    WaitForWaiterCount(0, 1);
+    auto WaitB = StartWait(*VmB, 0);
+    WaitForWaiterCount(0, 2);
+    auto WaitC = StartWait(*VmC, 0);
+    WaitForWaiterCount(0, 3);
+
+    EXPECT_EQ(Notify(*Notifier, 0, 0), UINT32_C(0));
+    EXPECT_EQ(WaiterCount(0), size_t{3});
+
+    EXPECT_EQ(Notify(*Notifier, 0, 2), UINT32_C(2));
+    ExpectWaitValue(WaitA, UINT32_C(0));
+    ExpectWaitValue(WaitB, UINT32_C(0));
+    EXPECT_EQ(WaiterCount(0), size_t{1});
+    EXPECT_FALSE(WaitC.waitFor(std::chrono::milliseconds(0)));
+
+    EXPECT_EQ(Notify(*Notifier, 0, 5), UINT32_C(1));
+    ExpectWaitValue(WaitC, UINT32_C(0));
+    CheckClean();
+  }
+
+  // Back-to-back notifications do not double-count waiters.
+  {
+    auto WaitA = StartWait(*VmA, 0);
+    WaitForWaiterCount(0, 1);
+    EXPECT_EQ(Notify(*Notifier, 0, 1), UINT32_C(1));
+    EXPECT_EQ(Notify(*Notifier, 0, 1), UINT32_C(0));
+    ExpectWaitValue(WaitA, UINT32_C(0));
+    CheckClean();
+
+    auto WaitB = StartWait(*VmB, 0);
+    WaitForWaiterCount(0, 1);
+    auto WaitC = StartWait(*VmC, 0);
+    WaitForWaiterCount(0, 2);
+    EXPECT_EQ(Notify(*Notifier, 0, 1), UINT32_C(1));
+    EXPECT_EQ(Notify(*Notifier, 0, 1), UINT32_C(1));
+    ExpectWaitValue(WaitB, UINT32_C(0));
+    ExpectWaitValue(WaitC, UINT32_C(0));
+    CheckClean();
+  }
+
+  // Already-notified waiter at head is skipped and detached.
+  {
+    {
+      std::unique_lock<std::mutex> Locker(MemInst->getWaiterMapMutex());
+      auto &W = MemInst->getWaiterMap()[UINT64_C(8)].emplace_back();
+      std::unique_lock<std::mutex> WaiterLocker(W.Mutex);
+      W.Notified = true;
+    }
+    auto WaitA = StartWait(*VmA, 8);
+    WaitForWaiterCount(8, 2);
+    EXPECT_EQ(Notify(*Notifier, 8, 1), UINT32_C(1));
+    ExpectWaitValue(WaitA, UINT32_C(0));
+    {
+      std::unique_lock<std::mutex> Locker(MemInst->getWaiterMapMutex());
+      EXPECT_TRUE(MemInst->getWaiterMap().empty());
+      ASSERT_EQ(MemInst->getDrainingWaiters().size(), size_t{1});
+      MemInst->getDrainingWaiters().clear();
+    }
+    CheckClean();
+  }
+
+  // Independent memory addresses keep separate FIFO queues.
+  {
+    auto WaitA = StartWait(*VmA, 0);
+    WaitForWaiterCount(0, 1);
+    auto WaitB = StartWait(*VmB, 4);
+    WaitForWaiterCount(4, 1);
+    auto WaitC = StartWait(*VmC, 0);
+    WaitForWaiterCount(0, 2);
+
+    EXPECT_EQ(Notify(*Notifier, 4, 1), UINT32_C(1));
+    ExpectWaitValue(WaitB, UINT32_C(0));
+    EXPECT_EQ(WaiterCount(4), size_t{0});
+    EXPECT_EQ(WaiterCount(0), size_t{2});
+
+    EXPECT_EQ(Notify(*Notifier, 0, 1), UINT32_C(1));
+    ExpectWaitValue(WaitA, UINT32_C(0));
+    EXPECT_EQ(WaiterCount(0), size_t{1});
+
+    EXPECT_EQ(Notify(*Notifier, 0, 1), UINT32_C(1));
+    ExpectWaitValue(WaitC, UINT32_C(0));
+    CheckClean();
+  }
+
+  // Timeout and cancellation clean up waiter entries.
+  {
+    auto TimedOut = StartWait(*VmA, 0, UINT64_C(1000000));
+    ExpectWaitValue(TimedOut, UINT32_C(2));
+    EXPECT_EQ(Notify(*Notifier, 0, 1), UINT32_C(0));
+    CheckClean();
+
+    auto Cancelled = StartWait(*VmB, 0);
+    WaitForWaiterCount(0, 1);
+    Cancelled.cancel();
+    ASSERT_TRUE(Cancelled.waitFor(kWaitLimit));
+    auto Res = Cancelled.get();
+    ASSERT_FALSE(Res);
+    EXPECT_EQ(Res.error(), WasmEdge::ErrCode::Value::Interrupted);
+    EXPECT_EQ(Notify(*Notifier, 0, 1), UINT32_C(0));
+    CheckClean();
+  }
+}
+
+TEST(ThreadTest, AtomicWaitNotifyStress) {
+  // Concurrent wait, timeout, and notify across independent addresses.
+  const std::array<WasmEdge::Byte, 95> Wasm{
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0e, 0x02, 0x60,
+      0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x60, 0x03, 0x7f, 0x7f, 0x7e, 0x01, 0x7f,
+      0x02, 0x10, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x06, 0x6d, 0x65, 0x6d, 0x6f,
+      0x72, 0x79, 0x02, 0x03, 0x01, 0x01, 0x03, 0x03, 0x02, 0x00, 0x01, 0x07,
+      0x13, 0x02, 0x06, 0x6e, 0x6f, 0x74, 0x69, 0x66, 0x79, 0x00, 0x00, 0x06,
+      0x77, 0x61, 0x69, 0x74, 0x33, 0x32, 0x00, 0x01, 0x0a, 0x19, 0x02, 0x0a,
+      0x00, 0x20, 0x00, 0x20, 0x01, 0xfe, 0x00, 0x02, 0x00, 0x0b, 0x0c, 0x00,
+      0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xfe, 0x01, 0x02, 0x00, 0x0b,
+  };
+  constexpr int kWaiters = 6;
+  constexpr int kIterations = 40;
+  constexpr uint32_t kAddresses = 3;
+  const std::array<WasmEdge::ValType, 2> NotifyTypes{
+      WasmEdge::ValType(WasmEdge::TypeCode::I32),
+      WasmEdge::ValType(WasmEdge::TypeCode::I32)};
+  const std::array<WasmEdge::ValType, 3> WaitTypes{
+      WasmEdge::ValType(WasmEdge::TypeCode::I32),
+      WasmEdge::ValType(WasmEdge::TypeCode::I32),
+      WasmEdge::ValType(WasmEdge::TypeCode::I64)};
+
+  WasmEdge::Runtime::Instance::ModuleInstance Env("env");
+  ASSERT_TRUE(Env.addHostMemory(
+      "memory",
+      std::make_unique<WasmEdge::Runtime::Instance::MemoryInstance>(
+          WasmEdge::AST::MemoryType(WasmEdge::AST::Limit(1, 1, false, true)))));
+  auto *MemInst = Env.findMemoryExports("memory");
+  ASSERT_NE(MemInst, nullptr);
+
+  auto MakeVM = [&]() {
+    WasmEdge::Configure Conf;
+    Conf.addProposal(WasmEdge::Proposal::Threads);
+    auto VM = std::make_unique<WasmEdge::VM::VM>(Conf);
+    EXPECT_TRUE(VM->registerModule(Env));
+    EXPECT_TRUE(VM->loadWasm(Wasm));
+    EXPECT_TRUE(VM->validate());
+    EXPECT_TRUE(VM->instantiate());
+    return VM;
+  };
+
+  std::atomic<int> Done{0};
+  std::atomic<uint64_t> TotalWoken{0};
+  std::atomic<uint64_t> TotalNotifyReturn{0};
+  std::vector<std::thread> Threads;
+  Threads.reserve(kWaiters + 2);
+
+  for (int W = 0; W < kWaiters; ++W) {
+    Threads.emplace_back([&, W]() {
+      auto VM = MakeVM();
+      for (int I = 0; I < kIterations; ++I) {
+        const uint32_t Addr =
+            static_cast<uint32_t>((W + I) % kAddresses) * UINT32_C(4);
+        auto Res = VM->execute("wait32",
+                               std::initializer_list<WasmEdge::ValVariant>{
+                                   Addr, UINT32_C(0), UINT64_C(200000)},
+                               WaitTypes);
+        ASSERT_TRUE(Res);
+        const uint32_t Status = (*Res)[0].first.get<uint32_t>();
+        EXPECT_TRUE(Status == UINT32_C(0) || Status == UINT32_C(2));
+        if (Status == UINT32_C(0)) {
+          TotalWoken.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+      Done.fetch_add(1, std::memory_order_release);
+    });
+  }
+
+  for (int N = 0; N < 2; ++N) {
+    Threads.emplace_back([&, N]() {
+      auto VM = MakeVM();
+      uint32_t Step = static_cast<uint32_t>(N);
+      while (Done.load(std::memory_order_acquire) < kWaiters) {
+        const uint32_t Addr = (Step % kAddresses) * UINT32_C(4);
+        const uint32_t Count = (Step % 3) + 1;
+        auto Res = VM->execute(
+            "notify", std::initializer_list<WasmEdge::ValVariant>{Addr, Count},
+            NotifyTypes);
+        ASSERT_TRUE(Res);
+        TotalNotifyReturn.fetch_add((*Res)[0].first.get<uint32_t>(),
+                                    std::memory_order_relaxed);
+        ++Step;
+        std::this_thread::yield();
+      }
+    });
+  }
+
+  for (auto &T : Threads) {
+    T.join();
+  }
+  EXPECT_EQ(TotalNotifyReturn.load(), TotalWoken.load());
+  std::unique_lock<std::mutex> Locker(MemInst->getWaiterMapMutex());
+  EXPECT_TRUE(MemInst->getWaiterMap().empty());
+  EXPECT_TRUE(MemInst->getDrainingWaiters().empty());
+}
 
 } // namespace
